@@ -46,13 +46,18 @@ app.post("/api/public-orders", async (req, res) => {
     const lines = Object.entries(details).map(([key, value]) =>
       `${String(key).slice(0, 80)}: ${String(value).slice(0, 500)}`
     );
-    const message = `🕷 سفارش جدید Spider man\n\n📦 نوع سفارش: ${type}\n\n${lines.join("\n")}`;
-
-    await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, Markup.inlineKeyboard([[
-      Markup.button.callback("✅ تأیید سفارش", "approve"),
-      Markup.button.callback("❌ رد سفارش", "reject")
-    ]]));
-    res.json({ success: true });
+    const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+    const order = {
+      id, userId: null, profile: null, type,
+      details: Object.fromEntries(Object.entries(details).slice(0, 15)
+        .map(([k, v]) => [String(k).slice(0, 80), String(v).slice(0, 500)])),
+      total: null, status: "pending", createdAt: Date.now(), updatedAt: Date.now()
+    };
+    orders.push(order);
+    saveOrders();
+    const message = `🕷 سفارش جدید Spider Man\n🧾 کد پیگیری: ${id}\n\n📦 نوع سفارش: ${type}\n\n${lines.join("\n")}`;
+    await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id));
+    res.json({ success: true, orderId: id });
   } catch (error) {
     console.error("Order submission failed:", error.message);
     res.status(500).json({ error: "Server error" });
@@ -224,28 +229,102 @@ bot.action(/^order:(approved|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
   }
 });
 
+const SITE_URL = "https://12mlml12.github.io/spiderman/";
+const MAIN_MENU = Markup.keyboard([
+  ["🟢 خرید TON", "🔵 فروش TON"],
+  ["⭐ خرید استارز", "🎁 خرید گیفت"],
+  ["💎 خرید پریمیوم", "📦 پیگیری سفارش"],
+  ["☎️ پشتیبانی"]
+]).resize();
+
+const supportWaiting = new Set();
+
+function shopMessage(ctx, title, description) {
+  return ctx.reply(
+    `${title}\n\n${description}\n\nبرای ادامه وارد فروشگاه Spider Man شو:`,
+    Markup.inlineKeyboard([[Markup.button.url("🕸 ورود به فروشگاه", SITE_URL)]])
+  );
+}
+
 bot.start((ctx) => ctx.reply(
-  "🕷 به ربات Spider man خوش آمدید!\n\nاز منوی زیر استفاده کنید:",
-  Markup.keyboard([
-    ["🟢 خرید TON", "🔵 فروش TON"],
-    ["⭐ خرید استارز", "🎁 خرید گیفت"],
-    ["💎 خرید پریمیوم", "📦 پیگیری سفارش"],
-    ["☎️ پشتیبانی"]
-  ]).resize()
+  `🕷 به Spider Man خوش اومدی، ${ctx.from.first_name || "دوست من"}!\n\n` +
+  `اینجا می‌تونی خدمات مربوط به TON، استارز، گیفت و پریمیوم رو ببینی، سفارشت رو ثبت کنی و وضعیتش رو پیگیری کنی.\n\n` +
+  `از منوی پایین انتخاب کن تا راهنماییت کنم. 🕸`,
+  MAIN_MENU
 ));
+
+bot.command("menu", (ctx) => ctx.reply("🕸 منوی اصلی Spider Man", MAIN_MENU));
+bot.command("help", (ctx) => ctx.reply(
+  "راهنمای سریع Spider Man\n\n🛒 برای ثبت سفارش، یکی از گزینه‌های خرید یا فروش رو انتخاب کن.\n📦 برای دیدن وضعیت سفارش‌های ثبت‌شده، «پیگیری سفارش» رو بزن.\n☎️ برای ارتباط با پشتیبانی، پیام خودت رو بعد از انتخاب «پشتیبانی» ارسال کن.",
+  MAIN_MENU
+));
+
+bot.hears("🟢 خرید TON", (ctx) => shopMessage(ctx, "🟢 خرید TON", "مقدار موردنظرت رو در سایت انتخاب کن و مراحل ثبت سفارش رو انجام بده."));
+bot.hears("🔵 فروش TON", (ctx) => shopMessage(ctx, "🔵 فروش TON", "برای ثبت درخواست فروش TON، وارد سایت شو و اطلاعات درخواستی رو با دقت وارد کن."));
+bot.hears("⭐ خرید استارز", (ctx) => shopMessage(ctx, "⭐ خرید Telegram Stars", "تعداد استارز موردنیازت رو انتخاب کن و یوزرنیم تلگرامت رو هنگام ثبت سفارش بررسی کن."));
+bot.hears("🎁 خرید گیفت", (ctx) => shopMessage(ctx, "🎁 خرید گیفت تلگرام", "گیفت موردنظرت رو در فروشگاه انتخاب کن و اطلاعات تحویل رو وارد کن."));
+bot.hears("💎 خرید پریمیوم", (ctx) => shopMessage(ctx, "💎 خرید Telegram Premium", "برای مشاهده گزینه‌ها و ثبت سفارش پریمیوم وارد فروشگاه شو."));
+
+bot.hears("📦 پیگیری سفارش", async (ctx) => {
+  const mine = orders
+    .filter(o => String(o.userId) === String(ctx.from.id))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .slice(0, 10);
+  if (!mine.length) {
+    return ctx.reply(
+      "📦 هنوز سفارشی که به همین حساب تلگرامت متصل باشه پیدا نکردم.\n\nاگر سفارشت رو داخل سایت و با ورود به تلگرام ثبت کردی، کمی بعد دوباره امتحان کن.",
+      MAIN_MENU
+    );
+  }
+  const statusNames = { pending: "⏳ در انتظار بررسی", approved: "✅ تأیید شده", rejected: "❌ رد شده" };
+  const lines = mine.map(o =>
+    `🧾 ${o.id}\n📌 ${statusNames[o.status] || o.status}\n🛍 ${o.type || "سفارش"}`
+  );
+  return ctx.reply(`📦 آخرین سفارش‌های تو:\n\n${lines.join("\n\n")}\n\nبرای جزئیات بیشتر، بخش حساب کاربری سایت رو ببین.`, MAIN_MENU);
+});
+
+bot.hears("☎️ پشتیبانی", async (ctx) => {
+  supportWaiting.add(ctx.from.id);
+  await ctx.reply(
+    "☎️ پشتیبانی Spider Man\n\nپیامت رو در یک پیام بفرست؛ درخواستت مستقیم برای پشتیبانی ارسال می‌شه. لطفاً اطلاعات حساس مثل رمز عبور یا کد ورودت رو ارسال نکن.\n\nبرای لغو، /cancel رو بزن."
+  );
+});
+
+bot.command("cancel", (ctx) => {
+  supportWaiting.delete(ctx.from.id);
+  return ctx.reply("درخواست ارسال پیام به پشتیبانی لغو شد. هر زمان خواستی از منوی اصلی انتخاب کن.", MAIN_MENU);
+});
+
+bot.on("text", async (ctx, next) => {
+  if (!supportWaiting.has(ctx.from.id)) return next();
+  const messageText = ctx.message.text || "";
+  if (messageText.startsWith("/")) return next();
+  supportWaiting.delete(ctx.from.id);
+  const username = ctx.from.username ? "@" + ctx.from.username : "بدون یوزرنیم";
+  const adminMessage =
+    `☎️ پیام جدید پشتیبانی Spider Man\n\n` +
+    `👤 ${ctx.from.first_name || ""} ${ctx.from.last_name || ""}\n` +
+    `🆔 ${username}\n` +
+    `🔢 Telegram ID: ${ctx.from.id}\n\n` +
+    `💬 پیام:\n${messageText}`;
+  try {
+    await bot.telegram.sendMessage(ADMIN_CHAT_ID, adminMessage);
+    await ctx.reply("✅ پیامت با موفقیت برای پشتیبانی ارسال شد. پاسخ از همین ربات برات فرستاده می‌شه.", MAIN_MENU);
+  } catch (err) {
+    console.error("Support forwarding failed:", err.message);
+    await ctx.reply("⚠️ ارسال پیام انجام نشد. کمی بعد دوباره تلاش کن.", MAIN_MENU);
+  }
+});
 
 bot.action("approve", async (ctx) => {
   if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.answerCbQuery("دسترسی غیرمجاز");
-  await ctx.answerCbQuery("سفارش تأیید شد");
-  await ctx.editMessageReplyMarkup();
-  await ctx.reply("✅ سفارش تأیید شد.");
+  await ctx.answerCbQuery("این دکمه قدیمی است؛ سفارش جدید را با دکمه اختصاصی خودش مدیریت کن.");
 });
 bot.action("reject", async (ctx) => {
   if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.answerCbQuery("دسترسی غیرمجاز");
-  await ctx.answerCbQuery("سفارش رد شد");
-  await ctx.editMessageReplyMarkup();
-  await ctx.reply("❌ سفارش رد شد.");
+  await ctx.answerCbQuery("این دکمه قدیمی است؛ سفارش جدید را با دکمه اختصاصی خودش مدیریت کن.");
 });
+
 bot.catch((err) => console.error("Bot error:", err));
 
 const PORT = Number(process.env.PORT) || 8080;
