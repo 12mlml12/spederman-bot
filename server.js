@@ -1,8 +1,11 @@
 const express = require("express");
 const { Telegraf, Markup } = require("telegraf");
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 
 const app = express();
-app.use(express.json({ limit: "20kb" }));
+app.use(express.json({ limit: "7mb" }));
 
 const SITE_ORIGIN = "https://12mlml12.github.io";
 const bot = new Telegraf(process.env.BOT_TOKEN);
@@ -76,9 +79,6 @@ app.post("/api/orders", async (req, res) => {
 
 
 // ---------- Telegram account + order history ----------
-const crypto = require("crypto");
-const fs = require("fs");
-const path = require("path");
 
 const DATA_FILE = path.join(process.cwd(), "spider-orders.json");
 let orders = [];
@@ -95,6 +95,44 @@ function saveOrders() {
   fs.writeFileSync(tmp, JSON.stringify(orders, null, 2), "utf8");
   fs.renameSync(tmp, DATA_FILE);
 }
+
+const EXTRA_FILE = path.join(process.cwd(), "spider-account-data.json");
+let accountData = { balances: {}, topups: [], comments: [] };
+try {
+  if (fs.existsSync(EXTRA_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(EXTRA_FILE, "utf8"));
+    if (saved && typeof saved === "object") accountData = {
+      balances: saved.balances || {}, topups: Array.isArray(saved.topups) ? saved.topups : [],
+      comments: Array.isArray(saved.comments) ? saved.comments : []
+    };
+  }
+} catch (err) { console.error("Could not read account database:", err.message); }
+function saveAccountData() {
+  const tmp = EXTRA_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(accountData, null, 2), "utf8");
+  fs.renameSync(tmp, EXTRA_FILE);
+}
+function adminDecisionKeyboard(kind, id) {
+  return Markup.inlineKeyboard([[
+    Markup.button.callback("✅ تأیید", `${kind}:approved:${id}`),
+    Markup.button.callback("❌ رد", `${kind}:rejected:${id}`)
+  ]]);
+}
+async function currentTonToman() {
+  try {
+    const response = await fetch("https://api.nobitex.ir/v2/orderbook/GRAMIRT");
+    const data = await response.json();
+    const bid = Number(data?.bids?.[0]?.[0]), ask = Number(data?.asks?.[0]?.[0]);
+    if (bid > 0 && ask > 0) return Math.round((bid + ask) / 2 / 10);
+  } catch (e) { console.error("TON rate lookup failed:", e.message); }
+  return 0;
+}
+app.get("/api/ton-rate", async (req, res) => {
+  if (req.headers.origin && req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
+  const rateToman = await currentTonToman();
+  if (!rateToman) return res.status(503).json({ success: false, error: "نرخ TON در دسترس نیست." });
+  res.json({ success: true, rateToman, currency: "Toman", source: "Nobitex GRAM/IRT", updatedAt: Date.now() });
+});
 function safeEqualHex(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
   try { return crypto.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex")); }
@@ -134,6 +172,72 @@ function requireUser(req, res, next) {
   req.telegramUser = user;
   next();
 }
+
+// Account balance, top-ups and moderated public comments.
+app.get("/api/account/summary", requireUser, (req, res) => {
+  const id = String(req.telegramUser.id);
+  res.json({
+    success: true, balance: Number(accountData.balances[id] || 0),
+    topups: accountData.topups.filter(x => x.userId === id)
+      .sort((a,b) => b.createdAt-a.createdAt)
+      .map(({id,method,amountLabel,status,createdAt}) => ({id,method,amountLabel,status,createdAt}))
+  });
+});
+app.get("/api/comments", (req, res) => {
+  res.json({ success: true, comments: accountData.comments.filter(c => c.status === "approved")
+    .sort((a,b) => b.createdAt-a.createdAt).slice(0,100)
+    .map(c => ({name:c.name,text:c.text,createdAt:c.createdAt})) });
+});
+app.post("/api/comments", requireUser, async (req, res) => {
+  try {
+    if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({error:"Forbidden origin"});
+    const text = String(req.body?.text || "").trim();
+    if (text.length < 3 || text.length > 700) return res.status(400).json({error:"متن نظر باید بین ۳ تا ۷۰۰ کاراکتر باشد."});
+    const profile = publicProfile(req.telegramUser);
+    const id = "CM" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+    const comment = {id,userId:String(profile.id),name:[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "کاربر",text,status:"pending",createdAt:Date.now()};
+    accountData.comments.push(comment); saveAccountData();
+    await bot.telegram.sendMessage(ADMIN_CHAT_ID,
+      `💬 نظر جدید برای بررسی\n👤 ${comment.name} ${profile.username ? "(@" + profile.username + ")" : ""}\n🆔 ${profile.id}\n\n${text}`,
+      adminDecisionKeyboard("comment",id));
+    res.json({success:true,id});
+  } catch(e) { console.error("Comment submit failed:",e.message); res.status(500).json({error:"ارسال نظر انجام نشد."}); }
+});
+app.post("/api/topups", requireUser, async (req, res) => {
+  try {
+    if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({error:"Forbidden origin"});
+    const body = req.body || {}, method = body.method;
+    if (!["card","ton"].includes(method)) return res.status(400).json({error:"روش افزایش موجودی نامعتبر است."});
+    const profile = publicProfile(req.telegramUser);
+    const id = "TP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+    let amountToman = 0, amountLabel = "", note = "", receiptBuffer = null;
+    if (method === "card") {
+      amountToman = Math.round(Number(body.amountToman));
+      if (!Number.isFinite(amountToman) || amountToman < 1000 || amountToman > 1000000000) return res.status(400).json({error:"مبلغ کارت‌به‌کارت معتبر نیست."});
+      const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(body.receipt || ""));
+      if (!match) return res.status(400).json({error:"تصویر رسید معتبر نیست؛ فقط JPG، PNG یا WEBP."});
+      receiptBuffer = Buffer.from(match[2],"base64");
+      if (!receiptBuffer.length || receiptBuffer.length > 4*1024*1024) return res.status(400).json({error:"حجم رسید باید کمتر از ۴ مگابایت باشد."});
+      amountLabel = amountToman.toLocaleString("fa-IR") + " تومان";
+      note = String(body.note || "").slice(0,500);
+    } else {
+      const amountTon = Number(body.amountTon);
+      if (!Number.isFinite(amountTon) || amountTon <= 0 || amountTon > 100000) return res.status(400).json({error:"مقدار TON معتبر نیست."});
+      const rate = await currentTonToman();
+      if (!rate) return res.status(503).json({error:"دریافت نرخ TON ممکن نشد؛ کمی بعد دوباره تلاش کن."});
+      amountToman = Math.round(amountTon * rate);
+      amountLabel = `${amountTon} TON (حدود ${amountToman.toLocaleString("fa-IR")} تومان)`;
+      note = `TX: ${String(body.txHash || "ارائه نشده").slice(0,180)} | Memo خالی`;
+    }
+    const topup = {id,userId:String(profile.id),profile,method,amountToman,amountLabel,note,status:"pending",createdAt:Date.now()};
+    accountData.topups.push(topup); saveAccountData();
+    const message = `💳 درخواست افزایش موجودی\n🧾 کد: ${id}\n👤 ${topup.profile.first_name} ${topup.profile.last_name}\n🆔 ${topup.profile.username ? "@"+topup.profile.username : topup.userId}\nروش: ${method === "card" ? "کارت‌به‌کارت" : "TON"}\nمبلغ: ${amountLabel}\nمعادل شارژ حساب در صورت تأیید: ${amountToman.toLocaleString("fa-IR")} تومان\n${note ? "توضیحات: "+note : ""}\n\n⚠️ با تأیید این درخواست دقیقاً همین مبلغ تومانی به موجودی کاربر اضافه می‌شود. ابتدا تراکنش را بررسی کن.`;
+    if (receiptBuffer) await bot.telegram.sendPhoto(ADMIN_CHAT_ID,{source:receiptBuffer},{caption:message,...adminDecisionKeyboard("topup",id)});
+    else await bot.telegram.sendMessage(ADMIN_CHAT_ID,message,adminDecisionKeyboard("topup",id));
+    res.json({success:true,id,status:"pending",amountToman,amountTon:method === "ton" ? Number(body.amountTon) : null,rateToman:method === "ton" ? Math.round(amountToman / Number(body.amountTon)) : null});
+  } catch(e) { console.error("Top-up submit failed:",e.message); res.status(500).json({error:"ثبت درخواست افزایش موجودی انجام نشد."}); }
+});
+
 function publicProfile(user) {
   return {
     id: String(user.id),
@@ -183,7 +287,11 @@ app.post("/api/account/orders", requireUser, async (req, res) => {
     const cleanItems = items.map(item => ({
       name: String(item?.name || "").slice(0, 100),
       quantity: Math.max(1, Math.min(999, Number(item?.quantity) || 1)),
-      price: Math.max(0, Math.min(1e12, Number(item?.price) || 0))
+      price: Math.max(0, Math.min(1e12, Number(item?.price) || 0)),
+      productDetails: {
+        username: String(item?.productDetails?.username || "").slice(0, 40),
+        phone: String(item?.productDetails?.phone || "").slice(0, 24)
+      }
     }));
     if (cleanItems.some(x => !x.name)) return res.status(400).json({ error: "نام محصول نامعتبر است." });
     const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
@@ -197,7 +305,7 @@ app.post("/api/account/orders", requireUser, async (req, res) => {
     };
     orders.push(order);
     saveOrders();
-    const lines = cleanItems.map(x => `• ${x.name} × ${x.quantity} — ${x.price * x.quantity}`);
+    const lines = cleanItems.map(x => `• ${x.name} × ${x.quantity} — ${x.price * x.quantity}${x.productDetails.username || x.productDetails.phone ? `\n   تلگرام: ${x.productDetails.username || "ثبت نشده"}\n   تلفن: ${x.productDetails.phone || "ثبت نشده"}` : ""}`);
     const message = `🕷 سفارش جدید ${id}\n👤 ${profile.first_name} ${profile.last_name}\n🆔 ${profile.username ? "@" + profile.username : "بدون یوزرنیم"}\n\n${lines.join("\n")}\n\n💰 جمع: ${total}\n📌 وضعیت: در انتظار بررسی`;
     try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id)); }
     catch (notifyError) { console.error("Admin notification failed:", notifyError.message); }
@@ -205,6 +313,38 @@ app.post("/api/account/orders", requireUser, async (req, res) => {
   } catch (error) {
     console.error("Authenticated order failed:", error.message);
     res.status(500).json({ error: "ثبت سفارش انجام نشد." });
+  }
+});
+
+
+bot.action(/^(topup|comment):(approved|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
+  if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.answerCbQuery("دسترسی غیرمجاز");
+  const [,kind,status,id] = ctx.match;
+  if (kind === "topup") {
+    const item = accountData.topups.find(x => x.id === id);
+    if (!item) return ctx.answerCbQuery("درخواست پیدا نشد.");
+    if (item.status !== "pending") return ctx.answerCbQuery("این درخواست قبلاً بررسی شده است.");
+    item.status = status;
+    if (status === "approved") {
+      const uid = String(item.userId);
+      accountData.balances[uid] = Number(accountData.balances[uid] || 0) + Number(item.amountToman || 0);
+    }
+    saveAccountData();
+    await ctx.answerCbQuery(status === "approved" ? "موجودی تأیید و شارژ شد" : "درخواست رد شد");
+    await ctx.editMessageReplyMarkup();
+    await bot.telegram.sendMessage(item.userId, status === "approved"
+      ? `✅ درخواست افزایش موجودی شما تأیید شد.\nمبلغ شارژشده: ${Number(item.amountToman).toLocaleString("fa-IR")} تومان`
+      : "❌ درخواست افزایش موجودی شما تأیید نشد. برای پیگیری با پشتیبانی تماس بگیر.");
+  } else {
+    const item = accountData.comments.find(x => x.id === id);
+    if (!item) return ctx.answerCbQuery("نظر پیدا نشد.");
+    if (item.status !== "pending") return ctx.answerCbQuery("این نظر قبلاً بررسی شده است.");
+    item.status = status; saveAccountData();
+    await ctx.answerCbQuery(status === "approved" ? "نظر منتشر شد" : "نظر رد شد");
+    await ctx.editMessageReplyMarkup();
+    await bot.telegram.sendMessage(item.userId, status === "approved"
+      ? "✅ نظر شما تأیید و در سایت منتشر شد."
+      : "❌ نظر شما توسط مدیریت تأیید نشد.");
   }
 });
 
