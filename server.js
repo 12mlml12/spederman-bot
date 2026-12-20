@@ -18,7 +18,7 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", SITE_ORIGIN);
     res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Secret");
   }
   if (req.method === "OPTIONS") return res.sendStatus(origin === SITE_ORIGIN ? 204 : 403);
   next();
@@ -97,13 +97,15 @@ function saveOrders() {
 }
 
 const EXTRA_FILE = path.join(process.cwd(), "spider-account-data.json");
-let accountData = { balances: {}, topups: [], comments: [] };
+let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [] };
 try {
   if (fs.existsSync(EXTRA_FILE)) {
     const saved = JSON.parse(fs.readFileSync(EXTRA_FILE, "utf8"));
     if (saved && typeof saved === "object") accountData = {
       balances: saved.balances || {}, topups: Array.isArray(saved.topups) ? saved.topups : [],
-      comments: Array.isArray(saved.comments) ? saved.comments : []
+      comments: Array.isArray(saved.comments) ? saved.comments : [],
+      ledger: Array.isArray(saved.ledger) ? saved.ledger : [],
+      support: Array.isArray(saved.support) ? saved.support : []
     };
   }
 } catch (err) { console.error("Could not read account database:", err.message); }
@@ -119,11 +121,23 @@ function adminDecisionKeyboard(kind, id) {
   ]]);
 }
 async function currentTonToman() {
+  // TON/USD from CoinGecko, USD/IRT from Nobitex. Nobitex IRT values are Rial;
+  // divide by 10 to return Toman. This is a quote only, never an on-chain payment check.
   try {
-    const response = await fetch("https://api.nobitex.ir/v2/orderbook/GRAMIRT");
-    const data = await response.json();
-    const bid = Number(data?.bids?.[0]?.[0]), ask = Number(data?.asks?.[0]?.[0]);
-    if (bid > 0 && ask > 0) return Math.round((bid + ask) / 2 / 10);
+    const [tonResponse, usdResponse] = await Promise.all([
+      fetch("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd", { headers: { accept: "application/json" } }),
+      fetch("https://api.nobitex.ir/v2/orderbook/USDTIRT", { headers: { accept: "application/json" } })
+    ]);
+    if (!tonResponse.ok || !usdResponse.ok) throw new Error("Rate provider unavailable");
+    const tonData = await tonResponse.json();
+    const usdData = await usdResponse.json();
+    const tonUsd = Number(tonData?.["the-open-network"]?.usd);
+    const bid = Number(usdData?.bids?.[0]?.[0]);
+    const ask = Number(usdData?.asks?.[0]?.[0]);
+    if (tonUsd > 0 && bid > 0 && ask > 0) {
+      const usdToman = ((bid + ask) / 2) / 10;
+      return Math.round(tonUsd * usdToman);
+    }
   } catch (e) { console.error("TON rate lookup failed:", e.message); }
   return 0;
 }
@@ -183,6 +197,28 @@ app.get("/api/account/summary", requireUser, (req, res) => {
       .map(({id,method,amountLabel,status,createdAt}) => ({id,method,amountLabel,status,createdAt}))
   });
 });
+app.get("/api/account/ledger", requireUser, (req, res) => {
+  const uid = String(req.telegramUser.id);
+  res.json({ success: true, entries: accountData.ledger.filter(x => x.userId === uid).sort((a,b) => b.createdAt-a.createdAt).slice(0,100) });
+});
+app.post("/api/support", requireUser, async (req, res) => {
+  try {
+    if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({error:"Forbidden origin"});
+    const message = String(req.body?.message || "").trim();
+    if (message.length < 5 || message.length > 1500) return res.status(400).json({error:"متن درخواست باید بین ۵ تا ۱۵۰۰ کاراکتر باشد."});
+    const profile = publicProfile(req.telegramUser);
+    const id = "SPT" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+    const ticket = {id,userId:String(profile.id),profile,message,status:"open",createdAt:Date.now()};
+    accountData.support.push(ticket); saveAccountData();
+    await bot.telegram.sendMessage(ADMIN_CHAT_ID, `☎️ درخواست پشتیبانی جدید
+کد: ${id}
+کاربر: ${profile.username ? "@"+profile.username : profile.id}
+
+${message}`);
+    res.json({success:true,id});
+  } catch(e) { console.error("Support request failed:",e.message); res.status(500).json({error:"ارسال درخواست پشتیبانی ناموفق بود."}); }
+});
+
 app.get("/api/comments", (req, res) => {
   res.json({ success: true, comments: accountData.comments.filter(c => c.status === "approved")
     .sort((a,b) => b.createdAt-a.createdAt).slice(0,100)
@@ -247,11 +283,17 @@ function publicProfile(user) {
     photo_url: String(user.photo_url || "")
   };
 }
-function orderKeyboard(id) {
-  return Markup.inlineKeyboard([[
-    Markup.button.callback("✅ تأیید سفارش", `order:approved:${id}`),
-    Markup.button.callback("❌ رد سفارش", `order:rejected:${id}`)
+function orderKeyboard(id, status = "pending") {
+  if (status === "pending") return Markup.inlineKeyboard([[
+    Markup.button.callback("🛠 شروع آماده‌سازی", `order:processing:${id}`),
+    Markup.button.callback("❌ رد و بازگشت وجه", `order:rejected:${id}`)
   ]]);
+  if (status === "processing") return Markup.inlineKeyboard([[
+    Markup.button.callback("📦 ارسال شد", `order:shipped:${id}`),
+    Markup.button.callback("❌ لغو و بازگشت وجه", `order:rejected:${id}`)
+  ]]);
+  if (status === "shipped") return Markup.inlineKeyboard([[Markup.button.callback("✅ تحویل شد", `order:completed:${id}`)]]);
+  return Markup.inlineKeyboard([]);
 }
 
 // Telegram Login Widget callback payload is verified server-side using the bot token.
@@ -271,15 +313,16 @@ app.get("/api/account", requireUser, (req, res) => {
 app.get("/api/my-orders", requireUser, (req, res) => {
   const mine = orders.filter(o => String(o.userId) === String(req.telegramUser.id))
     .sort((a, b) => b.createdAt - a.createdAt)
-    .map(({ id, type, details, total, status, createdAt, updatedAt }) =>
-      ({ id, type, details, total, status, createdAt, updatedAt }));
+    .map(({ id, type, details, items, total, status, paymentMethod, paymentStatus, statusHistory, createdAt, updatedAt }) =>
+      ({ id, type, details, items, total, status, paymentMethod, paymentStatus, statusHistory, createdAt, updatedAt }));
   res.json({ success: true, orders: mine });
 });
 
 app.post("/api/account/orders", requireUser, async (req, res) => {
   try {
     if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
-    const { items, details = {} } = req.body || {};
+    const { items, details = {}, paymentMethod = "balance" } = req.body || {};
+    if (paymentMethod !== "balance") return res.status(400).json({error:"روش پرداخت نامعتبر است."});
     if (!Array.isArray(items) || items.length < 1 || items.length > 30 ||
         !details || typeof details !== "object" || Array.isArray(details)) {
       return res.status(400).json({ error: "سبد خرید یا اطلاعات سفارش معتبر نیست." });
@@ -293,23 +336,29 @@ app.post("/api/account/orders", requireUser, async (req, res) => {
         phone: String(item?.productDetails?.phone || "").slice(0, 24)
       }
     }));
-    if (cleanItems.some(x => !x.name)) return res.status(400).json({ error: "نام محصول نامعتبر است." });
-    const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+    if (cleanItems.some(x => !x.name || x.price <= 0)) return res.status(400).json({ error: "اطلاعات یا قیمت محصول نامعتبر است." });
     const total = cleanItems.reduce((sum, x) => sum + x.price * x.quantity, 0);
-    const profile = publicProfile(req.telegramUser);
-    const order = {
-      id, userId: String(profile.id), profile, type: "سفارش سبد خرید",
-      items: cleanItems, details: Object.fromEntries(Object.entries(details).slice(0, 15)
-        .map(([k, v]) => [String(k).slice(0, 80), String(v).slice(0, 500)])),
-      total, status: "pending", createdAt: Date.now(), updatedAt: Date.now()
-    };
+    if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({error:"مبلغ سفارش معتبر نیست."});
+    const profile = publicProfile(req.telegramUser), uid = String(profile.id);
+    const balance = Number(accountData.balances[uid] || 0);
+    if (balance < total) return res.status(402).json({error:`موجودی کافی نیست. موجودی فعلی ${balance.toLocaleString("fa-IR")} تومان و مبلغ سفارش ${total.toLocaleString("fa-IR")} تومان است.`});
+    const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+    const now = Date.now();
+    const order = { id, userId:uid, profile, type:"سفارش سبد خرید", items:cleanItems,
+      details:Object.fromEntries(Object.entries(details).slice(0,15).map(([k,v])=>[String(k).slice(0,80),String(v).slice(0,500)])),
+      total, paymentMethod:"balance", paymentStatus:"paid", status:"pending", createdAt:now, updatedAt:now,
+      statusHistory:[{status:"pending",at:now}] };
+    // Debit and ledger entry are persisted together before confirming the order.
+    accountData.balances[uid] = balance - total;
+    accountData.ledger.push({id:"LD"+id,userId:uid,type:"purchase",amount:-total,orderId:id,description:"پرداخت سفارش از موجودی",createdAt:now});
     orders.push(order);
-    saveOrders();
-    const lines = cleanItems.map(x => `• ${x.name} × ${x.quantity} — ${x.price * x.quantity}${x.productDetails.username || x.productDetails.phone ? `\n   تلگرام: ${x.productDetails.username || "ثبت نشده"}\n   تلفن: ${x.productDetails.phone || "ثبت نشده"}` : ""}`);
-    const message = `🕷 سفارش جدید ${id}\n👤 ${profile.first_name} ${profile.last_name}\n🆔 ${profile.username ? "@" + profile.username : "بدون یوزرنیم"}\n\n${lines.join("\n")}\n\n💰 جمع: ${total}\n📌 وضعیت: در انتظار بررسی`;
-    try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id)); }
+    try { saveAccountData(); saveOrders(); }
+    catch (persistError) { accountData.balances[uid] = balance; accountData.ledger.pop(); orders.pop(); throw persistError; }
+    const lines = cleanItems.map(x => `• ${x.name} × ${x.quantity} — ${(x.price*x.quantity).toLocaleString("fa-IR")} تومان${x.productDetails.username || x.productDetails.phone ? `\n   تلگرام: ${x.productDetails.username || "ثبت نشده"}\n   تلفن: ${x.productDetails.phone || "ثبت نشده"}` : ""}`);
+    const message = `🕷 سفارش جدید ${id}\n👤 ${profile.first_name} ${profile.last_name}\n🆔 ${profile.username ? "@"+profile.username : "بدون یوزرنیم"}\n\n${lines.join("\n")}\n\n💰 مبلغ پرداخت‌شده از کیف پول سایت: ${total.toLocaleString("fa-IR")} تومان\n📌 وضعیت: در انتظار آماده‌سازی`;
+    try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id,"pending")); }
     catch (notifyError) { console.error("Admin notification failed:", notifyError.message); }
-    res.json({ success: true, order: { id, status: order.status, total } });
+    res.json({success:true,order:{id,status:order.status,total,balance:accountData.balances[uid],paymentStatus:"paid"}});
   } catch (error) {
     console.error("Authenticated order failed:", error.message);
     res.status(500).json({ error: "ثبت سفارش انجام نشد." });
@@ -328,6 +377,7 @@ bot.action(/^(topup|comment):(approved|rejected):([A-Za-z0-9]+)$/, async (ctx) =
     if (status === "approved") {
       const uid = String(item.userId);
       accountData.balances[uid] = Number(accountData.balances[uid] || 0) + Number(item.amountToman || 0);
+      accountData.ledger.push({id:"TP"+item.id,userId:uid,type:"topup",amount:Number(item.amountToman||0),description:"افزایش موجودی تأییدشده",createdAt:Date.now()});
     }
     saveAccountData();
     await ctx.answerCbQuery(status === "approved" ? "موجودی تأیید و شارژ شد" : "درخواست رد شد");
@@ -348,25 +398,29 @@ bot.action(/^(topup|comment):(approved|rejected):([A-Za-z0-9]+)$/, async (ctx) =
   }
 });
 
-bot.action(/^order:(approved|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
+bot.action(/^order:(processing|shipped|completed|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
   if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.answerCbQuery("دسترسی غیرمجاز");
-  const status = ctx.match[1];
-  const id = ctx.match[2];
-  const order = orders.find(o => o.id === id);
+  const status = ctx.match[1], id = ctx.match[2], order = orders.find(o => o.id === id);
   if (!order) return ctx.answerCbQuery("سفارش پیدا نشد.");
-  if (order.status !== "pending") return ctx.answerCbQuery("وضعیت این سفارش قبلاً مشخص شده است.");
-  order.status = status;
-  order.updatedAt = Date.now();
-  saveOrders();
-  await ctx.answerCbQuery(status === "approved" ? "سفارش تأیید شد" : "سفارش رد شد");
-  await ctx.editMessageReplyMarkup();
-  await ctx.reply(`${status === "approved" ? "✅" : "❌"} سفارش ${id} ${status === "approved" ? "تأیید" : "رد"} شد.`);
-  try {
-    await bot.telegram.sendMessage(order.userId,
-      `${status === "approved" ? "✅ سفارش شما تأیید شد." : "❌ سفارش شما رد شد."}\nکد پیگیری: ${id}\nبرای مشاهده جزئیات وارد حساب کاربری سایت شو.`);
-  } catch (notifyError) {
-    console.error("Customer notification failed:", notifyError.message);
+  const allowed = {pending:["processing","rejected"],processing:["shipped","rejected"],shipped:["completed"],completed:[],rejected:[]};
+  if (!(allowed[order.status] || []).includes(status)) return ctx.answerCbQuery("این مرحله قبلاً ثبت شده یا مجاز نیست.");
+  const previousStatus = order.status, now = Date.now();
+  order.status = status; order.updatedAt = now;
+  order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+  order.statusHistory.push({status,at:now});
+  if (status === "rejected" && order.paymentMethod === "balance" && order.paymentStatus === "paid" && !order.refundedAt) {
+    const uid = String(order.userId), refund = Number(order.total || 0);
+    accountData.balances[uid] = Number(accountData.balances[uid] || 0) + refund;
+    accountData.ledger.push({id:"RF"+order.id,userId:uid,type:"refund",amount:refund,orderId:order.id,description:"بازگشت وجه سفارش ردشده",createdAt:now});
+    order.paymentStatus = "refunded"; order.refundedAt = now;
+    saveAccountData();
   }
+  saveOrders();
+  await ctx.answerCbQuery("وضعیت سفارش به‌روزرسانی شد");
+  try { await ctx.editMessageReplyMarkup(orderKeyboard(id,status).reply_markup); } catch(e) {}
+  const labels = {processing:"در حال آماده‌سازی",shipped:"ارسال شده",completed:"تحویل شده",rejected:"رد شده و مبلغ به موجودی برگشت"};
+  try { await bot.telegram.sendMessage(order.userId, `🕷 به‌روزرسانی سفارش ${id}\nوضعیت جدید: ${labels[status]}${status === "rejected" ? `\nمبلغ بازگشتی: ${Number(order.total||0).toLocaleString("fa-IR")} تومان` : ""}\nبرای جزئیات بیشتر وارد حساب کاربری سایت شو.`); } catch(e) { console.error("Customer status notification failed:",e.message); }
+  await ctx.reply(`سفارش ${id}: ${labels[status]}`);
 });
 
 const SITE_URL = "https://12mlml12.github.io/spiderman/";
@@ -416,7 +470,7 @@ bot.hears("📦 پیگیری سفارش", async (ctx) => {
       MAIN_MENU
     );
   }
-  const statusNames = { pending: "⏳ در انتظار بررسی", approved: "✅ تأیید شده", rejected: "❌ رد شده" };
+  const statusNames = { pending: "⏳ در انتظار آماده‌سازی", processing: "🛠 در حال آماده‌سازی", shipped: "📦 ارسال شده", completed: "✅ تحویل شده", rejected: "❌ رد شده / مبلغ برگشت داده شد" };
   const lines = mine.map(o =>
     `🧾 ${o.id}\n📌 ${statusNames[o.status] || o.status}\n🛍 ${o.type || "سفارش"}`
   );
