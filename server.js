@@ -121,12 +121,12 @@ function adminDecisionKeyboard(kind, id) {
   ]]);
 }
 async function currentTonToman() {
-  // TON/USD from CoinGecko, USD/IRT from Nobitex. Nobitex IRT values are Rial;
-  // divide by 10 to return Toman. This is a quote only, never an on-chain payment check.
+  // نرخ TON/USD جهانی × نرخ USDT/IRT نوبیتکس؛ قیمت‌های IRT ریال هستند.
+  // خروجی به تومان تبدیل می‌شود. این فقط نرخ بازار است و تأیید پرداخت روی زنجیره نیست.
   try {
     const [tonResponse, usdResponse] = await Promise.all([
       fetch("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd", { headers: { accept: "application/json" } }),
-      fetch("https://api.nobitex.ir/v2/orderbook/USDTIRT", { headers: { accept: "application/json" } })
+      fetch("https://apiv2.nobitex.ir/v3/orderbook/USDTIRT", { headers: { accept: "application/json" } })
     ]);
     if (!tonResponse.ok || !usdResponse.ok) throw new Error("Rate provider unavailable");
     const tonData = await tonResponse.json();
@@ -135,17 +135,17 @@ async function currentTonToman() {
     const bid = Number(usdData?.bids?.[0]?.[0]);
     const ask = Number(usdData?.asks?.[0]?.[0]);
     if (tonUsd > 0 && bid > 0 && ask > 0) {
-      const usdToman = ((bid + ask) / 2) / 10;
-      return Math.round(tonUsd * usdToman);
+      const usdtToman = ((bid + ask) / 2) / 10;
+      return { rateToman: Math.round(tonUsd * usdtToman), tonUsd, usdtToman };
     }
   } catch (e) { console.error("TON rate lookup failed:", e.message); }
-  return 0;
+  return null;
 }
 app.get("/api/ton-rate", async (req, res) => {
   if (req.headers.origin && req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
-  const rateToman = await currentTonToman();
-  if (!rateToman) return res.status(503).json({ success: false, error: "نرخ TON در دسترس نیست." });
-  res.json({ success: true, rateToman, currency: "Toman", source: "Nobitex GRAM/IRT", updatedAt: Date.now() });
+  const quote = await currentTonToman();
+  if (!quote?.rateToman) return res.status(503).json({ success: false, error: "نرخ TON در دسترس نیست." });
+  res.json({ success: true, ...quote, currency: "Toman", source: "CoinGecko TON/USD + Nobitex USDT/IRT", updatedAt: Date.now() });
 });
 function safeEqualHex(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
