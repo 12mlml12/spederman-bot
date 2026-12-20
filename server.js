@@ -89,17 +89,20 @@ bot.action("reject", async (ctx) => {
 
 bot.catch((err) => console.error("Bot error:", err));
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 8080;
 
 async function start() {
-  if (!process.env.BOT_TOKEN || !ADMIN_CHAT_ID || !API_SECRET) {
+  if (!process.env.BOT_TOKEN ||
+      !process.env.ADMIN_CHAT_ID ||
+      !process.env.API_SECRET) {
     throw new Error("Missing environment variables");
   }
 
-  await bot.launch();
-  app.listen(PORT, () => {
+  app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);
   });
+
+  await bot.launch();
 }
 
 start().catch(console.error);
