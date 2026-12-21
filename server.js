@@ -125,47 +125,95 @@ function adminDecisionKeyboard(kind, id) {
 }
 let tonRateCache = null;
 let tonRateCacheAt = 0;
-async function currentTonToman() {
-  const now = Date.now();
-  // از درخواست‌های مکرر مرورگر به منابع بازار جلوگیری می‌کنیم.
-  if (tonRateCache && now - tonRateCacheAt < 15000) return tonRateCache;
+
+async function fetchJsonWithTimeout(url, timeoutMs = 12000) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const [tonResponse, usdResponse] = await Promise.all([
-      fetch("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd", { headers: { accept: "application/json" }, signal: controller.signal }),
-      fetch("https://apiv2.nobitex.ir/v3/orderbook/USDTIRT", { headers: { accept: "application/json" }, signal: controller.signal })
-    ]);
-    if (!tonResponse.ok || !usdResponse.ok) throw new Error(`Rate provider HTTP ${tonResponse.status}/${usdResponse.status}`);
-    const tonData = await tonResponse.json();
-    const usdData = await usdResponse.json();
+    const response = await fetch(url, {
+      cache: "no-store",
+      headers: { accept: "application/json", "user-agent": "SpiderManStore/1.0" },
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function currentTonToman(force = false) {
+  const now = Date.now();
+  if (!force && tonRateCache && now - tonRateCacheAt < 10000) return tonRateCache;
+
+  try {
+    // دریافت قیمت جهانی TON و نرخ تتر ایران از دو مسیر؛ در صورت اختلال orderbook از market/stats استفاده می‌شود.
+    const tonData = await fetchJsonWithTimeout(
+      "https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd",
+      12000
+    );
     const tonUsd = Number(tonData?.["the-open-network"]?.usd);
-    const bid = Number(usdData?.bids?.[0]?.[0]);
-    const ask = Number(usdData?.asks?.[0]?.[0]);
-    const last = Number(usdData?.lastTradePrice);
-    const usdtRial = bid > 0 && ask > 0 ? (bid + ask) / 2 : last;
-    if (!(tonUsd > 0) || !(usdtRial > 0)) throw new Error("Invalid TON or USDT market quote");
-    // Nobitex USDTIRT prices are Rial; convert to Toman exactly once.
+    if (!(tonUsd > 0) || !Number.isFinite(tonUsd)) throw new Error("CoinGecko returned an invalid TON/USD price");
+
+    let usdtRial = 0;
+    let nobitexSource = "USDTIRT orderbook";
+    try {
+      const market = await fetchJsonWithTimeout("https://apiv2.nobitex.ir/v3/orderbook/USDTIRT", 12000);
+      const bid = Number(market?.bids?.[0]?.[0]);
+      const ask = Number(market?.asks?.[0]?.[0]);
+      const last = Number(market?.lastTradePrice);
+      if (bid > 0 && ask > 0) usdtRial = (bid + ask) / 2;
+      else if (last > 0) usdtRial = last;
+    } catch (orderbookError) {
+      console.warn("Nobitex orderbook unavailable:", orderbookError.message);
+    }
+
+    if (!(usdtRial > 0)) {
+      const stats = await fetchJsonWithTimeout(
+        "https://api.nobitex.ir/market/stats?srcCurrency=usdt&dstCurrency=rls",
+        12000
+      );
+      const item = stats?.stats?.["usdt-rls"];
+      const latest = Number(item?.latest);
+      const bestBuy = Number(item?.bestBuy);
+      const bestSell = Number(item?.bestSell);
+      usdtRial = bestBuy > 0 && bestSell > 0 ? (bestBuy + bestSell) / 2 : latest;
+      nobitexSource = "USDT market stats";
+    }
+
+    if (!(usdtRial > 0) || !Number.isFinite(usdtRial)) throw new Error("Nobitex returned an invalid USDT/IRT price");
+    // قیمت USDT در API نوبیتکس ریال است؛ فقط یک‌بار به تومان تبدیل می‌شود.
     const usdtToman = usdtRial / 10;
-    const quote = { rateToman: Math.round(tonUsd * usdtToman), tonUsd, usdtToman, updatedAt: Date.now(), stale: false };
-    if (!(quote.rateToman > 0)) throw new Error("Calculated TON rate is invalid");
+    const rateToman = Math.round(tonUsd * usdtToman);
+    if (!(rateToman > 0) || !Number.isFinite(rateToman)) throw new Error("Calculated TON/Toman price is invalid");
+
+    const quote = {
+      rateToman, tonUsd, usdtToman, updatedAt: Date.now(),
+      stale: false, source: `CoinGecko TON/USD + Nobitex ${nobitexSource}`
+    };
     tonRateCache = quote;
     tonRateCacheAt = Date.now();
     return quote;
-  } catch (e) {
-    console.error("TON rate lookup failed:", e.message);
-    // Keep the last good quote briefly if one provider has a temporary outage.
-    if (tonRateCache && now - tonRateCacheAt < 120000) return { ...tonRateCache, stale: true };
+  } catch (error) {
+    console.error("TON rate lookup failed:", error.message);
+    // فقط برای قطعی کوتاه‌مدت، آخرین نرخ سالم با برچسب stale برگردانده می‌شود.
+    if (tonRateCache && now - tonRateCacheAt < 5 * 60 * 1000) {
+      return { ...tonRateCache, stale: true };
+    }
     return null;
-  } finally {
-    clearTimeout(timeout);
   }
 }
+
 app.get("/api/ton-rate", async (req, res) => {
-  if (req.headers.origin && req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
-  const quote = await currentTonToman();
-  if (!quote?.rateToman) return res.status(503).json({ success: false, error: "نرخ TON در دسترس نیست." });
-  res.json({ success: true, ...quote, currency: "Toman", source: "CoinGecko TON/USD + Nobitex USDT/IRT" });
+  if (req.headers.origin && req.headers.origin !== SITE_ORIGIN) {
+    return res.status(403).json({ error: "Forbidden origin" });
+  }
+  const quote = await currentTonToman(req.query.refresh === "1");
+  if (!quote?.rateToman) {
+    return res.status(503).json({ success: false, error: "نرخ TON در دسترس نیست؛ چند لحظه بعد دوباره تلاش کن." });
+  }
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.json({ success: true, ...quote, currency: "Toman" });
 });
 function safeEqualHex(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
@@ -280,6 +328,64 @@ app.post("/api/comments", requireUser, async (req, res) => {
     res.json({success:true,id});
   } catch(e) { console.error("Comment submit failed:",e.message); res.status(500).json({error:"ارسال نظر انجام نشد."}); }
 });
+async function sendTopupNotification(topup, receiptBuffer = null) {
+  const message = `💳 درخواست افزایش موجودی
+🧾 کد: ${topup.id}
+👤 ${topup.profile.first_name} ${topup.profile.last_name}
+🆔 ${topup.profile.username ? "@" + topup.profile.username : topup.userId}
+روش: ${topup.method === "card" ? "کارت‌به‌کارت" : "TON"}
+مبلغ: ${topup.amountLabel}
+معادل شارژ حساب در صورت تأیید: ${Number(topup.amountToman).toLocaleString("fa-IR")} تومان
+${topup.note ? "توضیحات: " + topup.note : ""}
+
+⚠️ با تأیید این درخواست دقیقاً همین مبلغ تومانی به موجودی کاربر اضافه می‌شود. ابتدا تراکنش را بررسی کن.`;
+
+  let lastError;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      if (receiptBuffer) {
+        await bot.telegram.sendPhoto(
+          ADMIN_CHAT_ID,
+          { source: receiptBuffer, filename: `receipt-${topup.id}.jpg` },
+          { caption: message, ...adminDecisionKeyboard("topup", topup.id) }
+        );
+      } else {
+        await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, adminDecisionKeyboard("topup", topup.id));
+      }
+      topup.adminNotifiedAt = Date.now();
+      topup.adminNotifyError = null;
+      saveAccountData();
+      return true;
+    } catch (error) {
+      lastError = error;
+      console.error(`Top-up admin notification attempt ${attempt} failed:`, error.message);
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 900 * attempt));
+    }
+  }
+
+  // اگر ارسال عکس به تلگرام مشکل داشت، متن و دکمه‌ها را جداگانه می‌فرستیم.
+  if (receiptBuffer) {
+    try {
+      await bot.telegram.sendMessage(
+        ADMIN_CHAT_ID,
+        `⚠️ ارسال تصویر رسید ناموفق بود؛ اطلاعات رسید در سرور ذخیره شده و از دستور /pendingtopups می‌توان دوباره ارسالش کرد.\n\n${message}\n\nخطای ارسال عکس: ${String(lastError?.message || "unknown").slice(0, 250)}`,
+        adminDecisionKeyboard("topup", topup.id)
+      );
+      topup.adminNotifiedAt = Date.now();
+      topup.adminNotifyError = "Photo upload failed; text notification delivered.";
+      saveAccountData();
+      return true;
+    } catch (fallbackError) {
+      lastError = fallbackError;
+    }
+  }
+
+  topup.adminNotifyError = String(lastError?.message || "Unknown Telegram notification error").slice(0, 500);
+  saveAccountData();
+  console.error("Top-up notification could not be delivered:", topup.id, topup.adminNotifyError);
+  return false;
+}
+
 app.post("/api/topups", requireUser, async (req, res) => {
   try {
     if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({error:"Forbidden origin"});
@@ -288,31 +394,56 @@ app.post("/api/topups", requireUser, async (req, res) => {
     const profile = publicProfile(req.telegramUser);
     const id = "TP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
     let amountToman = 0, amountLabel = "", note = "", receiptBuffer = null;
+
     if (method === "card") {
       amountToman = Math.round(Number(body.amountToman));
-      if (!Number.isFinite(amountToman) || amountToman < 1000 || amountToman > 1000000000) return res.status(400).json({error:"مبلغ کارت‌به‌کارت معتبر نیست."});
+      if (!Number.isFinite(amountToman) || amountToman < 1000 || amountToman > 1000000000) {
+        return res.status(400).json({error:"مبلغ کارت‌به‌کارت معتبر نیست."});
+      }
       const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(body.receipt || ""));
       if (!match) return res.status(400).json({error:"تصویر رسید معتبر نیست؛ فقط JPG، PNG یا WEBP."});
       receiptBuffer = Buffer.from(match[2],"base64");
-      if (!receiptBuffer.length || receiptBuffer.length > 4*1024*1024) return res.status(400).json({error:"حجم رسید باید کمتر از ۴ مگابایت باشد."});
+      if (!receiptBuffer.length || receiptBuffer.length > 4*1024*1024) {
+        return res.status(400).json({error:"حجم رسید باید کمتر از ۴ مگابایت باشد."});
+      }
       amountLabel = amountToman.toLocaleString("fa-IR") + " تومان";
       note = String(body.note || "").slice(0,500);
     } else {
       const amountTon = Number(body.amountTon);
-      if (!Number.isFinite(amountTon) || amountTon <= 0 || amountTon > 100000) return res.status(400).json({error:"مقدار TON معتبر نیست."});
+      if (!Number.isFinite(amountTon) || amountTon <= 0 || amountTon > 100000) {
+        return res.status(400).json({error:"مقدار TON معتبر نیست."});
+      }
       const rate = await currentTonToman();
       if (!rate) return res.status(503).json({error:"دریافت نرخ TON ممکن نشد؛ کمی بعد دوباره تلاش کن."});
-      amountToman = Math.round(amountTon * rate);
+      amountToman = Math.round(amountTon * rate.rateToman);
       amountLabel = `${amountTon} TON (حدود ${amountToman.toLocaleString("fa-IR")} تومان)`;
       note = `TX: ${String(body.txHash || "ارائه نشده").slice(0,180)} | Memo خالی`;
     }
-    const topup = {id,userId:String(profile.id),profile,method,amountToman,amountLabel,note,status:"pending",createdAt:Date.now()};
-    accountData.topups.push(topup); saveAccountData();
-    const message = `💳 درخواست افزایش موجودی\n🧾 کد: ${id}\n👤 ${topup.profile.first_name} ${topup.profile.last_name}\n🆔 ${topup.profile.username ? "@"+topup.profile.username : topup.userId}\nروش: ${method === "card" ? "کارت‌به‌کارت" : "TON"}\nمبلغ: ${amountLabel}\nمعادل شارژ حساب در صورت تأیید: ${amountToman.toLocaleString("fa-IR")} تومان\n${note ? "توضیحات: "+note : ""}\n\n⚠️ با تأیید این درخواست دقیقاً همین مبلغ تومانی به موجودی کاربر اضافه می‌شود. ابتدا تراکنش را بررسی کن.`;
-    if (receiptBuffer) await bot.telegram.sendPhoto(ADMIN_CHAT_ID,{source:receiptBuffer},{caption:message,...adminDecisionKeyboard("topup",id)});
-    else await bot.telegram.sendMessage(ADMIN_CHAT_ID,message,adminDecisionKeyboard("topup",id));
-    res.json({success:true,id,status:"pending",amountToman,amountTon:method === "ton" ? Number(body.amountTon) : null,rateToman:method === "ton" ? Math.round(amountToman / Number(body.amountTon)) : null});
-  } catch(e) { console.error("Top-up submit failed:",e.message); res.status(500).json({error:"ثبت درخواست افزایش موجودی انجام نشد."}); }
+
+    const topup = {
+      id, userId:String(profile.id), profile, method, amountToman, amountLabel, note,
+      status:"pending", createdAt:Date.now(), adminNotifiedAt:null, adminNotifyError:null,
+      receiptMime: method === "card" ? String(body.receipt).match(/^data:image\/(jpeg|png|webp);base64,/)?.[1] : null,
+      receiptBase64: method === "card" ? String(body.receipt).split(",")[1] : null
+    };
+    accountData.topups.push(topup);
+    saveAccountData();
+
+    // ثبت درخواست از ارسال پیام تلگرام مستقل است؛ قطعی تلگرام نباید باعث ثبت دوباره یا خطای کاذب برای مشتری شود.
+    const notified = await sendTopupNotification(topup, receiptBuffer);
+    res.json({
+      success:true, id, status:"pending", amountToman,
+      adminNotified: notified,
+      notificationMessage: notified
+        ? "درخواست ثبت شد و برای مدیریت ارسال شد."
+        : "درخواست ذخیره شد، اما ارسال پیام به مدیریت ناموفق بود و باید از دستور بازیابی بات استفاده شود.",
+      amountTon:method === "ton" ? Number(body.amountTon) : null,
+      rateToman:method === "ton" ? Math.round(amountToman / Number(body.amountTon)) : null
+    });
+  } catch(error) {
+    console.error("Top-up submit failed:", error.message);
+    res.status(500).json({error:"ثبت درخواست افزایش موجودی انجام نشد."});
+  }
 });
 
 function publicProfile(user) {
@@ -518,6 +649,35 @@ bot.on("contact", async (ctx) => {
   await ctx.reply("از این به بعد برای ورود دوباره می‌توانی از گزینه ورود تلگرام در سایت استفاده کنی.", MAIN_MENU);
 });
 bot.hears("❌ انصراف", (ctx) => ctx.reply("فرآیند ساخت حساب لغو شد.", MAIN_MENU));
+
+bot.command("pendingtopups", async (ctx) => {
+  if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) {
+    return ctx.reply("⛔ دسترسی غیرمجاز.");
+  }
+  const pending = accountData.topups
+    .filter(item => item.status === "pending")
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .slice(0, 30);
+  if (!pending.length) return ctx.reply("✅ درخواست افزایش موجودیِ در انتظار بررسی وجود ندارد.");
+  await ctx.reply(`📋 ${pending.length} درخواست در انتظار بررسی پیدا شد. موارد زیر ارسال می‌شوند:`);
+  for (const item of pending) {
+    try {
+      const recoveryMessage = `🔁 بازیابی درخواست افزایش موجودی\n🧾 کد: ${item.id}\n👤 ${item.profile?.first_name || ""} ${item.profile?.last_name || ""}\n🆔 ${item.profile?.username ? "@" + item.profile.username : item.userId}\nروش: ${item.method === "card" ? "کارت‌به‌کارت" : "TON"}\nمبلغ: ${item.amountLabel}\nمعادل شارژ: ${Number(item.amountToman || 0).toLocaleString("fa-IR")} تومان\n${item.note ? "توضیحات: " + item.note : ""}`;
+      if (item.receiptBase64) {
+        const ext = item.receiptMime === "png" ? "png" : item.receiptMime === "webp" ? "webp" : "jpg";
+        await bot.telegram.sendPhoto(
+          ADMIN_CHAT_ID,
+          { source: Buffer.from(item.receiptBase64, "base64"), filename: `receipt-${item.id}.${ext}` },
+          { caption: recoveryMessage, ...adminDecisionKeyboard("topup", item.id) }
+        );
+      } else {
+        await bot.telegram.sendMessage(ADMIN_CHAT_ID, recoveryMessage, adminDecisionKeyboard("topup", item.id));
+      }
+    } catch (error) {
+      console.error("Pending top-up recovery failed:", item.id, error.message);
+    }
+  }
+});
 
 bot.command("menu", (ctx) => ctx.reply("🕸 منوی اصلی Spider Man", MAIN_MENU));
 bot.command("help", (ctx) => ctx.reply(
