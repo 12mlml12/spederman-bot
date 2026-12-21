@@ -97,7 +97,7 @@ function saveOrders() {
 }
 
 const EXTRA_FILE = path.join(process.cwd(), "spider-account-data.json");
-let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [] };
+let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {} };
 try {
   if (fs.existsSync(EXTRA_FILE)) {
     const saved = JSON.parse(fs.readFileSync(EXTRA_FILE, "utf8"));
@@ -105,7 +105,10 @@ try {
       balances: saved.balances || {}, topups: Array.isArray(saved.topups) ? saved.topups : [],
       comments: Array.isArray(saved.comments) ? saved.comments : [],
       ledger: Array.isArray(saved.ledger) ? saved.ledger : [],
-      support: Array.isArray(saved.support) ? saved.support : []
+      support: Array.isArray(saved.support) ? saved.support : [],
+      registrationChallenges: saved.registrationChallenges && typeof saved.registrationChallenges === "object" ? saved.registrationChallenges : {},
+      loginTickets: saved.loginTickets && typeof saved.loginTickets === "object" ? saved.loginTickets : {},
+      phones: saved.phones && typeof saved.phones === "object" ? saved.phones : {}
     };
   }
 } catch (err) { console.error("Could not read account database:", err.message); }
@@ -120,32 +123,49 @@ function adminDecisionKeyboard(kind, id) {
     Markup.button.callback("❌ رد", `${kind}:rejected:${id}`)
   ]]);
 }
+let tonRateCache = null;
+let tonRateCacheAt = 0;
 async function currentTonToman() {
-  // نرخ TON/USD جهانی × نرخ USDT/IRT نوبیتکس؛ قیمت‌های IRT ریال هستند.
-  // خروجی به تومان تبدیل می‌شود. این فقط نرخ بازار است و تأیید پرداخت روی زنجیره نیست.
+  const now = Date.now();
+  // از درخواست‌های مکرر مرورگر به منابع بازار جلوگیری می‌کنیم.
+  if (tonRateCache && now - tonRateCacheAt < 15000) return tonRateCache;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
   try {
     const [tonResponse, usdResponse] = await Promise.all([
-      fetch("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd", { headers: { accept: "application/json" } }),
-      fetch("https://apiv2.nobitex.ir/v3/orderbook/USDTIRT", { headers: { accept: "application/json" } })
+      fetch("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd", { headers: { accept: "application/json" }, signal: controller.signal }),
+      fetch("https://apiv2.nobitex.ir/v3/orderbook/USDTIRT", { headers: { accept: "application/json" }, signal: controller.signal })
     ]);
-    if (!tonResponse.ok || !usdResponse.ok) throw new Error("Rate provider unavailable");
+    if (!tonResponse.ok || !usdResponse.ok) throw new Error(`Rate provider HTTP ${tonResponse.status}/${usdResponse.status}`);
     const tonData = await tonResponse.json();
     const usdData = await usdResponse.json();
     const tonUsd = Number(tonData?.["the-open-network"]?.usd);
     const bid = Number(usdData?.bids?.[0]?.[0]);
     const ask = Number(usdData?.asks?.[0]?.[0]);
-    if (tonUsd > 0 && bid > 0 && ask > 0) {
-      const usdtToman = ((bid + ask) / 2) / 10;
-      return { rateToman: Math.round(tonUsd * usdtToman), tonUsd, usdtToman };
-    }
-  } catch (e) { console.error("TON rate lookup failed:", e.message); }
-  return null;
+    const last = Number(usdData?.lastTradePrice);
+    const usdtRial = bid > 0 && ask > 0 ? (bid + ask) / 2 : last;
+    if (!(tonUsd > 0) || !(usdtRial > 0)) throw new Error("Invalid TON or USDT market quote");
+    // Nobitex USDTIRT prices are Rial; convert to Toman exactly once.
+    const usdtToman = usdtRial / 10;
+    const quote = { rateToman: Math.round(tonUsd * usdtToman), tonUsd, usdtToman, updatedAt: Date.now(), stale: false };
+    if (!(quote.rateToman > 0)) throw new Error("Calculated TON rate is invalid");
+    tonRateCache = quote;
+    tonRateCacheAt = Date.now();
+    return quote;
+  } catch (e) {
+    console.error("TON rate lookup failed:", e.message);
+    // Keep the last good quote briefly if one provider has a temporary outage.
+    if (tonRateCache && now - tonRateCacheAt < 120000) return { ...tonRateCache, stale: true };
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 app.get("/api/ton-rate", async (req, res) => {
   if (req.headers.origin && req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
   const quote = await currentTonToman();
   if (!quote?.rateToman) return res.status(503).json({ success: false, error: "نرخ TON در دسترس نیست." });
-  res.json({ success: true, ...quote, currency: "Toman", source: "CoinGecko TON/USD + Nobitex USDT/IRT", updatedAt: Date.now() });
+  res.json({ success: true, ...quote, currency: "Toman", source: "CoinGecko TON/USD + Nobitex USDT/IRT" });
 });
 function safeEqualHex(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
@@ -186,6 +206,27 @@ function requireUser(req, res, next) {
   req.telegramUser = user;
   next();
 }
+
+// Registration by explicit Telegram contact sharing. Challenges and login tickets are one-use.
+app.post("/api/auth/register/start", (req, res) => {
+  if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
+  const challenge = crypto.randomBytes(18).toString("hex");
+  accountData.registrationChallenges[challenge] = { createdAt: Date.now(), expiresAt: Date.now() + 10 * 60 * 1000 };
+  saveAccountData();
+  res.json({ success: true, botUrl: `https://t.me/spider_mana_bot?start=reg_${challenge}` });
+});
+
+app.post("/api/auth/bot/consume", (req, res) => {
+  if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
+  const ticket = String(req.body?.ticket || "");
+  const entry = accountData.loginTickets[ticket];
+  if (!entry || entry.expiresAt < Date.now()) return res.status(401).json({ error: "لینک ورود منقضی شده یا قبلاً استفاده شده است." });
+  delete accountData.loginTickets[ticket];
+  saveAccountData();
+  const token = signToken({ ...entry.profile, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 });
+  res.json({ success: true, token, user: entry.profile });
+});
+
 
 // Account balance, top-ups and moderated public comments.
 app.get("/api/account/summary", requireUser, (req, res) => {
@@ -440,12 +481,43 @@ function shopMessage(ctx, title, description) {
   );
 }
 
-bot.start((ctx) => ctx.reply(
-  `🕷 به Spider Man خوش اومدی، ${ctx.from.first_name || "دوست من"}!\n\n` +
-  `اینجا می‌تونی خدمات مربوط به TON، استارز، گیفت و پریمیوم رو ببینی، سفارشت رو ثبت کنی و وضعیتش رو پیگیری کنی.\n\n` +
-  `از منوی پایین انتخاب کن تا راهنماییت کنم. 🕸`,
-  MAIN_MENU
-));
+bot.start(async (ctx) => {
+  const payload = String(ctx.startPayload || "");
+  if (payload.startsWith("reg_")) {
+    const challenge = payload.slice(4);
+    const record = accountData.registrationChallenges[challenge];
+    if (!record || record.expiresAt < Date.now()) return ctx.reply("این درخواست ساخت حساب منقضی شده است. دوباره از سایت روی ساخت حساب کاربری بزن.", MAIN_MENU);
+    accountData.registrationChallenges[challenge].telegramId = String(ctx.from.id);
+    saveAccountData();
+    return ctx.reply("برای ساخت حساب Spider man، شماره تلفن متصل به همین حساب تلگرام را با زدن دکمه زیر به‌صورت داوطلبانه ارسال کن. فقط شماره خودت پذیرفته می‌شود.", Markup.keyboard([[Markup.button.contactRequest("📱 ارسال شماره تلفن من")], ["❌ انصراف"]]).resize().oneTime());
+  }
+  return ctx.reply(
+    `🕷 به Spider Man خوش اومدی، ${ctx.from.first_name || "دوست من"}!\n\n` +
+    `اینجا می‌تونی خدمات مربوط به TON، استارز، گیفت و پریمیوم رو ببینی، سفارشت رو ثبت کنی و وضعیتش رو پیگیری کنی.\n\n` +
+    `از منوی پایین انتخاب کن تا راهنماییت کنم. 🕸`, MAIN_MENU
+  );
+});
+
+bot.on("contact", async (ctx) => {
+  const contact = ctx.message.contact;
+  if (!contact || String(contact.user_id) !== String(ctx.from.id)) {
+    return ctx.reply("⚠️ فقط شماره متصل به حساب تلگرام خودت قابل ثبت است. دوباره دکمه ارسال شماره من را بزن.");
+  }
+  const challengeEntry = Object.entries(accountData.registrationChallenges)
+    .find(([, value]) => value.telegramId === String(ctx.from.id) && value.expiresAt > Date.now());
+  if (!challengeEntry) return ctx.reply("درخواست ساخت حساب پیدا نشد یا منقضی شده است. دوباره از سایت شروع کن.", MAIN_MENU);
+  const [challenge] = challengeEntry;
+  delete accountData.registrationChallenges[challenge];
+  const profile = publicProfile(ctx.from);
+  accountData.phones[String(ctx.from.id)] = String(contact.phone_number || "");
+  const ticket = crypto.randomBytes(24).toString("hex");
+  accountData.loginTickets[ticket] = { profile, expiresAt: Date.now() + 10 * 60 * 1000 };
+  saveAccountData();
+  const loginUrl = `${SITE_URL}?tg_auth=${ticket}`;
+  await ctx.reply("✅ شماره تلفن و شناسه تلگرامت ثبت شد. برای ورود به حساب سایت، روی لینک یک‌بارمصرف زیر بزن. این لینک تا ۱۰ دقیقه معتبر و فقط یک‌بار قابل استفاده است.", Markup.inlineKeyboard([[Markup.button.url("ورود به حساب Spider man", loginUrl)]]));
+  await ctx.reply("از این به بعد برای ورود دوباره می‌توانی از گزینه ورود تلگرام در سایت استفاده کنی.", MAIN_MENU);
+});
+bot.hears("❌ انصراف", (ctx) => ctx.reply("فرآیند ساخت حساب لغو شد.", MAIN_MENU));
 
 bot.command("menu", (ctx) => ctx.reply("🕸 منوی اصلی Spider Man", MAIN_MENU));
 bot.command("help", (ctx) => ctx.reply(
