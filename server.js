@@ -402,7 +402,7 @@ app.post("/api/comments", requireUser, async (req, res) => {
     res.json({success:true,id});
   } catch(e) { console.error("Comment submit failed:",e.message); res.status(500).json({error:"ارسال نظر انجام نشد."}); }
 });
-async function sendTopupNotification(topup, receiptBuffer = null) {
+async function sendTopupNotification(topup, receiptBuffer = null, receiptFileId = null) {
   const message = `💳 درخواست افزایش موجودی
 🧾 کد: ${topup.id}
 👤 نام: ${[topup.profile.first_name, topup.profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}
@@ -419,10 +419,10 @@ ${topup.note ? "توضیحات: " + topup.note : ""}
   let lastError;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      if (receiptBuffer) {
+      if (receiptFileId || receiptBuffer) {
         await bot.telegram.sendPhoto(
           ADMIN_CHAT_ID,
-          { source: receiptBuffer, filename: `receipt-${topup.id}.jpg` },
+          receiptFileId || { source: receiptBuffer, filename: `receipt-${topup.id}.jpg` },
           { caption: message, ...adminDecisionKeyboard("topup", topup.id) }
         );
       } else {
@@ -440,7 +440,7 @@ ${topup.note ? "توضیحات: " + topup.note : ""}
   }
 
   // اگر ارسال عکس به تلگرام مشکل داشت، متن و دکمه‌ها را جداگانه می‌فرستیم.
-  if (receiptBuffer) {
+  if (receiptBuffer || receiptFileId) {
     try {
       await bot.telegram.sendMessage(
         ADMIN_CHAT_ID,
@@ -509,16 +509,14 @@ app.post("/api/topups", requireUser, async (req, res) => {
     saveAccountData();
 
     // ثبت درخواست از ارسال پیام تلگرام مستقل است؛ قطعی تلگرام نباید باعث ثبت دوباره یا خطای کاذب برای مشتری شود.
-    const notified = await sendTopupNotification(topup, receiptBuffer);
     res.json({
       success:true, id, status:"pending", amountToman,
-      adminNotified: notified,
-      notificationMessage: notified
-        ? "درخواست ثبت شد و برای مدیریت ارسال شد."
-        : "درخواست ذخیره شد، اما ارسال پیام به مدیریت ناموفق بود و باید از دستور بازیابی بات استفاده شود.",
+      adminNotified: false,
+      notificationMessage: "درخواست ثبت شد؛ تصویر رسید در حال ارسال برای مدیریت است.",
       amountTon:method === "ton" ? Number(body.amountTon) : null,
       rateToman:method === "ton" ? Math.round(amountToman / Number(body.amountTon)) : null
     });
+    setImmediate(() => sendTopupNotification(topup, receiptBuffer).catch(err => console.error("Queued top-up notification failed:", err.message)));
   } catch(error) {
     console.error("Top-up submit failed:", error.message);
     res.status(500).json({error:"ثبت درخواست افزایش موجودی انجام نشد."});
@@ -816,7 +814,7 @@ bot.action("wallet_ton", async (ctx) => {
   return ctx.reply("◈ افزایش موجودی با TON\n\nمقدار TON واریزشده رو وارد کن (مثلاً 2.5). بعد از اون TX Hash رو می‌پرسم.\n⚠️ شبکه و آدرس مقصد رو قبل از انتقال با پشتیبانی هماهنگ کن؛ فقط انتقال‌های قابل بررسی تأیید می‌شن.\nبرای لغو /cancel رو بزن.");
 });
 
-async function createBotTopup(ctx, method, amountToman, amountLabel, note, receiptBuffer = null, receiptMime = null) {
+async function createBotTopup(ctx, method, amountToman, amountLabel, note, receiptBuffer = null, receiptFileId = null) {
   const profile = publicProfile(ctx.from);
   if (method === "card") {
     const remaining = Math.max(0, cardTopupDailyLimit(profile.id) - cardTopupUsedToday(profile.id));
@@ -825,10 +823,10 @@ async function createBotTopup(ctx, method, amountToman, amountLabel, note, recei
   const id = "TP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
   const topup = { id, userId:String(profile.id), profile, method, amountToman, amountLabel, note,
     status:"pending", createdAt:Date.now(), adminNotifiedAt:null, adminNotifyError:null,
-    receiptMime, receiptBase64:receiptBuffer ? receiptBuffer.toString("base64") : null };
+    receiptMime:receiptBuffer ? "jpeg" : null, receiptBase64:receiptBuffer ? receiptBuffer.toString("base64") : null, receiptFileId };
   accountData.topups.push(topup);
   saveAccountData();
-  const notified = await sendTopupNotification(topup, receiptBuffer);
+  const notified = await sendTopupNotification(topup, receiptBuffer, receiptFileId);
   return { id, notified };
 }
 
@@ -839,17 +837,12 @@ bot.on("photo", async (ctx, next) => {
     const photos = ctx.message.photo || [];
     const photo = photos[photos.length - 1];
     if (!photo) return ctx.reply("⚠️ تصویر رسید دریافت نشد؛ دوباره به‌صورت عکس ارسال کن.");
-    const fileLink = await ctx.telegram.getFileLink(photo.file_id);
-    const response = await fetch(fileLink.href);
-    if (!response.ok) throw new Error("Receipt download failed");
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (!buffer.length || buffer.length > 4 * 1024 * 1024) return ctx.reply("⚠️ حجم تصویر رسید باید کمتر از ۴ مگابایت باشه. عکس کم‌حجم‌تری بفرست.");
     const remaining = Math.max(0, cardTopupDailyLimit(uid) - cardTopupUsedToday(uid));
     if (flow.amountToman > remaining) {
       topupFlows.delete(uid);
       return ctx.reply(`⛔ سقف باقی‌مانده امروزت ${remaining.toLocaleString("fa-IR")} تومان شده. درخواست ثبت نشد.`, MAIN_MENU);
     }
-    const result = await createBotTopup(ctx, "card", flow.amountToman, flow.amountToman.toLocaleString("fa-IR") + " تومان", "ثبت درخواست از ربات", buffer, "jpeg");
+    const result = await createBotTopup(ctx, "card", flow.amountToman, flow.amountToman.toLocaleString("fa-IR") + " تومان", "ثبت درخواست از ربات", null, photo.file_id);
     topupFlows.delete(uid);
     return ctx.reply(`✅ درخواست افزایش موجودی ثبت شد.\n\n🧾 کد پیگیری: ${result.id}\n💰 مبلغ: ${flow.amountToman.toLocaleString("fa-IR")} تومان\n⏳ وضعیت: در انتظار بررسی مدیریت\n\nبعد از تأیید رسید، مبلغ به کیف پولت اضافه می‌شه.`, MAIN_MENU);
   } catch (error) {
@@ -985,11 +978,11 @@ bot.command("pendingtopups", async (ctx) => {
   for (const item of pending) {
     try {
       const recoveryMessage = `🔁 بازیابی درخواست افزایش موجودی\n🧾 کد: ${item.id}\n👤 ${item.profile?.first_name || ""} ${item.profile?.last_name || ""}\n🆔 ${item.profile?.username ? "@" + item.profile.username : item.userId}\nروش: ${item.method === "card" ? "کارت‌به‌کارت" : "TON"}\nمبلغ: ${item.amountLabel}\nمعادل شارژ: ${Number(item.amountToman || 0).toLocaleString("fa-IR")} تومان\n${item.note ? "توضیحات: " + item.note : ""}`;
-      if (item.receiptBase64) {
+      if (item.receiptFileId || item.receiptBase64) {
         const ext = item.receiptMime === "png" ? "png" : item.receiptMime === "webp" ? "webp" : "jpg";
         await bot.telegram.sendPhoto(
           ADMIN_CHAT_ID,
-          { source: Buffer.from(item.receiptBase64, "base64"), filename: `receipt-${item.id}.${ext}` },
+          item.receiptFileId || { source: Buffer.from(item.receiptBase64, "base64"), filename: `receipt-${item.id}.${ext}` },
           { caption: recoveryMessage, ...adminDecisionKeyboard("topup", item.id) }
         );
       } else {
@@ -1031,19 +1024,39 @@ function shopPreview(flow, profile) {
   return `🧾 پیش‌نمایش سفارش\n\n👤 ${[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "کاربر"}\n🆔 ${profile.id}\n🔗 ${profile.username ? "@"+profile.username : "بدون یوزرنیم"}\n\n${lines}\n\nاگه اطلاعات درسته، ثبت سفارش رو بزن. ❤️`;
 }
 async function createBotShopOrder(ctx, flow) {
-  const profile = publicProfile(ctx.from), id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+  const profile = publicProfile(ctx.from), uid = String(profile.id);
+  const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
   const now = Date.now(), details = { ...flow.data, "ثبت از": "ربات تلگرام" };
   const total = Number(flow.data._total || 0);
   delete details._total;
-  const order = { id, userId:String(profile.id), profile, type:flow.kind, details, total:total > 0 ? total : null,
-    status:"pending", paymentStatus:total > 0 ? "awaiting_payment" : "quote_required", createdAt:now, updatedAt:now,
-    statusHistory:[{status:"pending",at:now}] };
-  orders.push(order); saveOrders();
+  // Only fixed-price purchases debit the wallet. Selling TON and quote-required orders do not.
+  const isPurchase = String(flow.kind || "").startsWith("خرید");
+  const shouldDebit = isPurchase && Number.isSafeInteger(total) && total > 0;
+  const balance = Number(accountData.balances[uid] || 0);
+  if (shouldDebit && balance < total) {
+    const err = new Error(`موجودی ناکافی است. موجودی فعلی: ${balance.toLocaleString("fa-IR")} تومان؛ مبلغ سفارش: ${total.toLocaleString("fa-IR")} تومان.`);
+    err.code = "INSUFFICIENT_BALANCE";
+    throw err;
+  }
+  const order = { id, userId:uid, profile, type:flow.kind, details, total:total > 0 ? total : null,
+    paymentMethod:shouldDebit ? "balance" : null, paymentStatus:shouldDebit ? "paid" : (total > 0 ? "awaiting_payment" : "quote_required"),
+    status:"pending", createdAt:now, updatedAt:now, statusHistory:[{status:"pending",at:now}] };
+  if (shouldDebit) {
+    accountData.balances[uid] = balance - total;
+    accountData.ledger.push({id:"LD"+id,userId:uid,type:"purchase",amount:-total,orderId:id,description:`پرداخت ${flow.kind} از موجودی کیف پول`,createdAt:now});
+  }
+  orders.push(order);
+  try { if (shouldDebit) saveAccountData(); saveOrders(); }
+  catch (persistError) {
+    orders.pop();
+    if (shouldDebit) { accountData.balances[uid] = balance; accountData.ledger.pop(); }
+    throw persistError;
+  }
   const detailLines = Object.entries(details).map(([k,v]) => `• ${k}: ${v}`).join("\n");
-  const message = `🕷 سفارش جدید Spider man\n🧾 کد: ${id}\n👤 نام: ${[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}\n🆔 آیدی عددی: ${profile.id}\n🔗 یوزرنیم: ${profile.username ? "@"+profile.username : "ندارد"}\n🕒 زمان ثبت: ${new Date(now).toLocaleString("fa-IR", {timeZone:"Asia/Tehran"})}\n\n📦 نوع سفارش: ${flow.kind}\n${detailLines}\n\n💰 مبلغ: ${total > 0 ? total.toLocaleString("fa-IR") + " تومان" : "نیازمند استعلام مدیریت"}\n⏳ وضعیت: در انتظار بررسی`;
+  const message = `🕷 سفارش جدید Spider man\n🧾 کد: ${id}\n👤 نام: ${[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}\n🆔 آیدی عددی: ${profile.id}\n🔗 یوزرنیم: ${profile.username ? "@"+profile.username : "ندارد"}\n🕒 زمان ثبت: ${new Date(now).toLocaleString("fa-IR", {timeZone:"Asia/Tehran"})}\n\n📦 نوع سفارش: ${flow.kind}\n${detailLines}\n\n💰 مبلغ: ${total > 0 ? total.toLocaleString("fa-IR") + " تومان" : "نیازمند استعلام مدیریت"}\n${shouldDebit ? `✅ پرداخت از کیف پول انجام شد\n💳 موجودی باقی‌مانده: ${accountData.balances[uid].toLocaleString("fa-IR")} تومان` : "⏳ وضعیت: در انتظار بررسی"}`;
   try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id,"pending")); }
   catch (error) { console.error("Bot shop admin notification failed:", error.message); }
-  return id;
+  return { id, balance:accountData.balances[uid] ?? balance, debited:shouldDebit };
 }
 
 bot.hears("🟢 خرید TON", async (ctx) => {
@@ -1097,10 +1110,10 @@ bot.action("shop:confirm", async (ctx) => {
   if (!flow || flow.stage !== "confirm") return ctx.answerCbQuery("سفارشی برای ثبت پیدا نکردم.");
   await ctx.answerCbQuery();
   try {
-    const id = await createBotShopOrder(ctx, flow);
+    const result = await createBotShopOrder(ctx, flow);
     shopFlows.delete(uid);
-    return ctx.reply(`✅ سفارشت ثبت شد!\n\n🧾 کد پیگیری: ${id}\n⏳ وضعیت: در انتظار بررسی مدیریت\n\nنتیجه از همین ربات بهت اطلاع داده می‌شه. ❤️`, MAIN_MENU);
-  } catch (error) { console.error("Bot order creation failed:",error.message); return ctx.reply("⚠️ ثبت سفارش انجام نشد. کمی بعد دوباره تلاش کن."); }
+    return ctx.reply(`✅ سفارشت ثبت شد!\n\n🧾 کد پیگیری: ${result.id}\n${result.debited ? `💳 مبلغ از موجودی کم شد.\n💰 موجودی باقی‌مانده: ${result.balance.toLocaleString("fa-IR")} تومان\n` : ""}⏳ وضعیت: در انتظار بررسی مدیریت\n\nنتیجه از همین ربات بهت اطلاع داده می‌شه. ❤️`, MAIN_MENU);
+  } catch (error) { console.error("Bot order creation failed:",error.message); return ctx.reply(error.code === "INSUFFICIENT_BALANCE" ? `❌ ${error.message}\n\nبرای ادامه، اول کیف پولت رو شارژ کن.` : "⚠️ ثبت سفارش انجام نشد. کمی بعد دوباره تلاش کن."); }
 });
 
 bot.hears("📦 پیگیری سفارش", async (ctx) => {
@@ -1249,6 +1262,19 @@ const PORT = Number(process.env.PORT) || 8080;
 async function start() {
   if (!process.env.BOT_TOKEN || !ADMIN_CHAT_ID || !API_SECRET) {
     throw new Error("Missing environment variables");
+  }
+  // دکمه اختصاصی Open کنار کادر پیام تلگرام برای باز کردن فروشگاه
+  try {
+    await bot.telegram.setChatMenuButton({
+      menu_button: {
+        type: "web_app",
+        text: "Open",
+        web_app: { url: SITE_URL }
+      }
+    });
+    console.log("Telegram Open menu button configured.");
+  } catch (error) {
+    console.error("Could not configure Telegram Open menu button:", error.message);
   }
   app.listen(PORT, "0.0.0.0", () => console.log(`Server running on port ${PORT}`));
   await bot.launch();
