@@ -27,7 +27,7 @@ app.use((req, res, next) => {
 app.get("/", (req, res) => res.send("Spider man bot is running"));
 
 const recentRequests = new Map();
-app.post("/api/public-orders", async (req, res) => {
+app.post("/api/public-orders", requireUser, async (req, res) => {
   try {
     if (req.headers.origin !== SITE_ORIGIN) {
       return res.status(403).json({ error: "Forbidden origin" });
@@ -50,15 +50,18 @@ app.post("/api/public-orders", async (req, res) => {
       `${String(key).slice(0, 80)}: ${String(value).slice(0, 500)}`
     );
     const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+    const profile = publicProfile(req.telegramUser);
+    const createdAt = Date.now();
     const order = {
-      id, userId: null, profile: null, type,
+      id, userId: String(profile.id), profile, type,
       details: Object.fromEntries(Object.entries(details).slice(0, 15)
         .map(([k, v]) => [String(k).slice(0, 80), String(v).slice(0, 500)])),
-      total: null, status: "pending", createdAt: Date.now(), updatedAt: Date.now()
+      total: null, status: "pending", createdAt, updatedAt: createdAt,
+      statusHistory: [{ status: "pending", at: createdAt }]
     };
     orders.push(order);
     saveOrders();
-    const message = `🕷 سفارش جدید Spider Man\n🧾 کد پیگیری: ${id}\n\n📦 نوع سفارش: ${type}\n\n${lines.join("\n")}`;
+    const message = `🕷 سفارش جدید Spider Man\n🧾 کد پیگیری: ${id}\n👤 نام: ${[profile.first_name, profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}\n🆔 آیدی عددی: ${profile.id}\n🔗 یوزرنیم: ${profile.username ? "@" + profile.username : "ندارد"}\n🕒 زمان ثبت: ${new Date(createdAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}\n\n📦 نوع سفارش: ${type}\n\n${lines.join("\n")}`;
     await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id));
     res.json({ success: true, orderId: id });
   } catch (error) {
@@ -402,8 +405,10 @@ app.post("/api/comments", requireUser, async (req, res) => {
 async function sendTopupNotification(topup, receiptBuffer = null) {
   const message = `💳 درخواست افزایش موجودی
 🧾 کد: ${topup.id}
-👤 ${topup.profile.first_name} ${topup.profile.last_name}
-🆔 ${topup.profile.username ? "@" + topup.profile.username : topup.userId}
+👤 نام: ${[topup.profile.first_name, topup.profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}
+🆔 آیدی عددی: ${topup.userId}
+🔗 یوزرنیم: ${topup.profile.username ? "@" + topup.profile.username : "ندارد"}
+🕒 زمان ثبت: ${new Date(topup.createdAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}
 روش: ${topup.method === "card" ? "کارت‌به‌کارت" : "TON"}
 مبلغ: ${topup.amountLabel}
 معادل شارژ حساب در صورت تأیید: ${Number(topup.amountToman).toLocaleString("fa-IR")} تومان
@@ -468,11 +473,12 @@ app.post("/api/topups", requireUser, async (req, res) => {
 
     if (method === "card") {
       const uid = String(req.telegramUser.id);
-      if (!accountData.verified[uid]) return res.status(403).json({error:"برای افزایش موجودی با کارت‌به‌کارت، ابتدا باید احراز هویتت در ربات تأیید شود."});
       amountToman = Math.round(Number(body.amountToman));
       if (!Number.isFinite(amountToman) || amountToman < 1000 || amountToman > 4000000) {
-        return res.status(400).json({error:"مبلغ کارت‌به‌کارت باید بین ۱٬۰۰۰ تا ۴٬۰۰۰٬۰۰۰ تومان باشد."});
+        return res.status(400).json({error:"مبلغ کارت‌به‌کارت باید حداقل ۱٬۰۰۰ تومان و حداکثر ۴٬۰۰۰٬۰۰۰ تومان باشد."});
       }
+      const remaining = Math.max(0, cardTopupDailyLimit(uid) - cardTopupUsedToday(uid));
+      if (amountToman > remaining) return res.status(403).json({error:`سقف باقی‌مانده کارت‌به‌کارت امروز شما ${remaining.toLocaleString("fa-IR")} تومان است. برای افزایش سقف روزانه تا ۴٬۰۰۰٬۰۰۰ تومان، احراز هویت لازمه.`});
       const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(body.receipt || ""));
       if (!match) return res.status(400).json({error:"تصویر رسید معتبر نیست؛ فقط JPG، PNG یا WEBP."});
       receiptBuffer = Buffer.from(match[2],"base64");
@@ -585,7 +591,8 @@ app.post("/api/account/orders", requireUser, async (req, res) => {
     try { saveAccountData(); saveOrders(); }
     catch (persistError) { accountData.balances[uid] = balance; accountData.ledger.pop(); orders.pop(); throw persistError; }
     const lines = cleanItems.map(x => `• ${x.name} × ${x.quantity} — ${(x.price*x.quantity).toLocaleString("fa-IR")} تومان${x.productDetails.username || x.productDetails.phone ? `\n   تلگرام: ${x.productDetails.username || "ثبت نشده"}\n   تلفن: ${x.productDetails.phone || "ثبت نشده"}` : ""}`);
-    const message = `🕷 سفارش جدید ${id}\n👤 ${profile.first_name} ${profile.last_name}\n🆔 ${profile.username ? "@"+profile.username : "بدون یوزرنیم"}\n\n${lines.join("\n")}\n\n💰 مبلغ پرداخت‌شده از کیف پول سایت: ${total.toLocaleString("fa-IR")} تومان\n📌 وضعیت: در انتظار آماده‌سازی`;
+    const detailLines = Object.entries(order.details || {}).map(([key, value]) => `• ${key}: ${value}`).join("\n");
+    const message = `🕷 سفارش جدید ${id}\n👤 نام: ${[profile.first_name, profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}\n🆔 آیدی عددی: ${profile.id}\n🔗 یوزرنیم: ${profile.username ? "@"+profile.username : "ندارد"}\n🕒 زمان ثبت: ${new Date(now).toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}\n\n📦 محصولات:\n${lines.join("\n")}\n\n📝 اطلاعات تکمیلی:\n${detailLines || "ثبت نشده"}\n\n💰 مبلغ پرداخت‌شده از کیف پول سایت: ${total.toLocaleString("fa-IR")} تومان\n📌 وضعیت: در انتظار آماده‌سازی`;
     try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id,"pending")); }
     catch (notifyError) { console.error("Admin notification failed:", notifyError.message); }
     res.json({success:true,order:{id,status:order.status,total,balance:accountData.balances[uid],paymentStatus:"paid"}});
@@ -668,12 +675,22 @@ const SITE_URL = "https://12mlml12.github.io/spiderman/";
 const MAIN_MENU = Markup.keyboard([
   ["🟢 خرید TON", "🔵 فروش TON"],
   ["⭐ خرید استارز", "🎁 خرید گیفت"],
-  ["💎 خرید پریمیوم", "📦 پیگیری سفارش"],
+  ["💎 خرید پریمیوم", "👛 باز کردن ولت TON"],
+  ["📦 پیگیری سفارش"],
+  ["💳 افزایش موجودی"],
   ["👤 حساب کاربری"],
   ["☎️ پشتیبانی"]
 ]).resize();
 
 const supportWaiting = new Set();
+function parseBotNumber(value) {
+  const normalized = String(value || "")
+    .replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d))
+    .replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d))
+    .replace(/[٬,،\s]/g, "")
+    .replace(/٫/g, ".");
+  return Number(normalized);
+}
 
 function shopMessage(ctx, title, description) {
   return ctx.reply(
@@ -715,7 +732,8 @@ async function showAccountMenu(ctx) {
   const verified = Boolean(accountData.verified[uid]);
   return ctx.reply(accountSummaryText(uid), Markup.inlineKeyboard([
     [Markup.button.url("🌐 ورود به حساب سایت", loginUrl)],
-    [Markup.button.callback(verified ? "🏦 اطلاعات کارت‌به‌کارت" : "🔐 احراز هویت مشتری", verified ? "card_info" : "customer_kyc")]
+    [Markup.button.callback("💳 افزایش موجودی", "wallet_topup")],
+    [Markup.button.callback(verified ? "🏦 اطلاعات کارت‌به‌کارت" : "🔐 احراز هویت برای افزایش سقف", verified ? "card_info" : "customer_kyc")]
   ]));
 }
 
@@ -738,9 +756,107 @@ bot.start(async (ctx) => {
 
 bot.hears("👤 حساب کاربری", showAccountMenu);
 bot.hears("↩️ بازگشت به منو", (ctx) => ctx.reply("🕸 برگشتیم به منوی اصلی؛ از کجا شروع کنیم؟", MAIN_MENU));
-function cardPaymentDetailsText() {
-  return "🏦 اطلاعات کارت‌به‌کارت Spider man\n\nبانک: ایران‌زمین\nشماره کارت: 5057 8519 4097 3560\nبه نام: ماهان معینی‌فرد\n\n⚠️ سقف هر واریزی: ۴٬۰۰۰٬۰۰۰ تومان\nلطفاً فقط پس از تأیید احراز هویت واریز کن و تصویر رسید را از بخش افزایش موجودی سایت ثبت کن. شارژ حساب بعد از بررسی و تأیید رسید انجام می‌شود.";
+function iranDayStart(timestamp = Date.now()) {
+  const iranOffset = 3.5 * 60 * 60 * 1000;
+  const shifted = new Date(timestamp + iranOffset);
+  return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - iranOffset;
 }
+function cardTopupDailyLimit(uid) {
+  return accountData.verified[String(uid)] ? 4000000 : 520000;
+}
+function cardTopupUsedToday(uid) {
+  const start = iranDayStart();
+  return accountData.topups
+    .filter(x => String(x.userId) === String(uid) && x.method === "card" && x.createdAt >= start && x.status !== "rejected")
+    .reduce((sum, x) => sum + Number(x.amountToman || 0), 0);
+}
+function cardPaymentDetailsText(uid) {
+  const verified = Boolean(accountData.verified[String(uid)]);
+  const limit = cardTopupDailyLimit(uid);
+  return `🏦 اطلاعات کارت‌به‌کارت Spider man\n\nبانک: ایران‌زمین\nشماره کارت: 5057 8519 4097 3560\nبه نام: ماهان معینی‌فرد\n\n📌 سقف روزانه کارت‌به‌کارت حساب شما: ${limit.toLocaleString("fa-IR")} تومان\n${verified ? "✅ احراز هویت تأیید شده؛ سقف افزایش‌یافته برای حساب شما فعاله." : "🔐 برای افزایش سقف کارت‌به‌کارت، احراز هویت حساب کاربری لازمه."}\n\n⚠️ فقط به همین شماره کارت واریز کن. قبل از پرداخت، نام صاحب کارت رو بررسی کن. بعد از واریز، تصویر واضح رسید رو همین‌جا ارسال کن. شارژ موجودی فقط پس از بررسی و تأیید مدیریت انجام می‌شه.`;
+}
+
+const topupFlows = new Map();
+function topupMethodKeyboard() {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback("💳 کارت‌به‌کارت", "wallet_card")],
+    [Markup.button.callback("◈ شارژ با TON", "wallet_ton")],
+    [Markup.button.callback("🔐 احراز هویت / افزایش سقف", "customer_kyc")]
+  ]);
+}
+bot.hears("💳 افزایش موجودی", async (ctx) => {
+  const uid = String(ctx.from.id);
+  if (!accountData.phones[uid]) {
+    awaitingPhone.add(uid);
+    return ctx.reply("📱 برای افزایش موجودی، اول باید حساب کاربری‌ات رو با شماره متصل به همین تلگرام ثبت‌نام کنی.\n\nدکمه زیر رو بزن تا ثبت‌نام انجام بشه.", Markup.keyboard([[Markup.button.contactRequest("📲 ثبت‌نام با شماره تلفن من")], ["↩️ بازگشت به منو"]]).resize().oneTime());
+  }
+  const remaining = Math.max(0, cardTopupDailyLimit(uid) - cardTopupUsedToday(uid));
+  return ctx.reply(`💳 افزایش موجودی کیف پول Spider man\n\n💰 موجودی فعلی: ${Number(accountData.balances[uid] || 0).toLocaleString("fa-IR")} تومان\n📅 سقف روزانه کارت‌به‌کارت: ${cardTopupDailyLimit(uid).toLocaleString("fa-IR")} تومان\n📌 باقی‌مانده امروز: ${remaining.toLocaleString("fa-IR")} تومان\n\n🚨 هشدار امنیتی: فقط به اطلاعاتی اعتماد کن که همین ربات رسمی نمایش می‌ده. هیچ‌وقت رمز پویا، CVV2، کد پیامکی یا کد ورود تلگرام رو برای هیچ‌کس نفرست. مراقب صفحات و پیام‌های جعلی باش!\n\nروش افزایش موجودی رو انتخاب کن:`, topupMethodKeyboard());
+});
+bot.action("wallet_topup", async (ctx) => {
+  await ctx.answerCbQuery();
+  return ctx.reply("💳 روش افزایش موجودی رو انتخاب کن:", topupMethodKeyboard());
+});
+bot.action("wallet_card", async (ctx) => {
+  const uid = String(ctx.from.id);
+  shopFlows.delete(uid);
+  await ctx.answerCbQuery();
+  if (!accountData.phones[uid]) return ctx.reply("اول از منوی حساب کاربری ثبت‌نام کن.", MAIN_MENU);
+  const remaining = Math.max(0, cardTopupDailyLimit(uid) - cardTopupUsedToday(uid));
+  if (remaining <= 0) return ctx.reply(`⛔ سقف روزانه کارت‌به‌کارت شما تکمیل شده است.\n\n🔐 برای افزایش سقف روزانه تا ۴٬۰۰۰٬۰۰۰ تومان، احراز هویت حساب کاربری لازمه.`, Markup.inlineKeyboard([[Markup.button.callback("🔐 درخواست احراز هویت", "customer_kyc")]]));
+  topupFlows.set(uid, { method:"card", stage:"amount", remaining });
+  return ctx.reply(`${cardPaymentDetailsText(uid)}\n\n✍️ حالا مبلغی که واریز کردی رو به تومان و فقط به‌صورت عدد بفرست.\nحداکثر مبلغ قابل ثبت امروز: ${remaining.toLocaleString("fa-IR")} تومان\nبرای لغو /cancel رو بزن.`);
+});
+bot.action("wallet_ton", async (ctx) => {
+  const uid = String(ctx.from.id);
+  shopFlows.delete(uid);
+  await ctx.answerCbQuery();
+  if (!accountData.phones[uid]) return ctx.reply("اول از منوی حساب کاربری ثبت‌نام کن.", MAIN_MENU);
+  topupFlows.set(uid, { method:"ton", stage:"amount" });
+  return ctx.reply("◈ افزایش موجودی با TON\n\nمقدار TON واریزشده رو وارد کن (مثلاً 2.5). بعد از اون TX Hash رو می‌پرسم.\n⚠️ شبکه و آدرس مقصد رو قبل از انتقال با پشتیبانی هماهنگ کن؛ فقط انتقال‌های قابل بررسی تأیید می‌شن.\nبرای لغو /cancel رو بزن.");
+});
+
+async function createBotTopup(ctx, method, amountToman, amountLabel, note, receiptBuffer = null, receiptMime = null) {
+  const profile = publicProfile(ctx.from);
+  if (method === "card") {
+    const remaining = Math.max(0, cardTopupDailyLimit(profile.id) - cardTopupUsedToday(profile.id));
+    if (amountToman > remaining) throw new Error(`سقف باقی‌مانده امروز ${remaining.toLocaleString("fa-IR")} تومان است.`);
+  }
+  const id = "TP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+  const topup = { id, userId:String(profile.id), profile, method, amountToman, amountLabel, note,
+    status:"pending", createdAt:Date.now(), adminNotifiedAt:null, adminNotifyError:null,
+    receiptMime, receiptBase64:receiptBuffer ? receiptBuffer.toString("base64") : null };
+  accountData.topups.push(topup);
+  saveAccountData();
+  const notified = await sendTopupNotification(topup, receiptBuffer);
+  return { id, notified };
+}
+
+bot.on("photo", async (ctx, next) => {
+  const uid = String(ctx.from.id), flow = topupFlows.get(uid);
+  if (!flow || flow.method !== "card" || flow.stage !== "receipt") return next();
+  try {
+    const photos = ctx.message.photo || [];
+    const photo = photos[photos.length - 1];
+    if (!photo) return ctx.reply("⚠️ تصویر رسید دریافت نشد؛ دوباره به‌صورت عکس ارسال کن.");
+    const fileLink = await ctx.telegram.getFileLink(photo.file_id);
+    const response = await fetch(fileLink.href);
+    if (!response.ok) throw new Error("Receipt download failed");
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (!buffer.length || buffer.length > 4 * 1024 * 1024) return ctx.reply("⚠️ حجم تصویر رسید باید کمتر از ۴ مگابایت باشه. عکس کم‌حجم‌تری بفرست.");
+    const remaining = Math.max(0, cardTopupDailyLimit(uid) - cardTopupUsedToday(uid));
+    if (flow.amountToman > remaining) {
+      topupFlows.delete(uid);
+      return ctx.reply(`⛔ سقف باقی‌مانده امروزت ${remaining.toLocaleString("fa-IR")} تومان شده. درخواست ثبت نشد.`, MAIN_MENU);
+    }
+    const result = await createBotTopup(ctx, "card", flow.amountToman, flow.amountToman.toLocaleString("fa-IR") + " تومان", "ثبت درخواست از ربات", buffer, "jpeg");
+    topupFlows.delete(uid);
+    return ctx.reply(`✅ درخواست افزایش موجودی ثبت شد.\n\n🧾 کد پیگیری: ${result.id}\n💰 مبلغ: ${flow.amountToman.toLocaleString("fa-IR")} تومان\n⏳ وضعیت: در انتظار بررسی مدیریت\n\nبعد از تأیید رسید، مبلغ به کیف پولت اضافه می‌شه.`, MAIN_MENU);
+  } catch (error) {
+    console.error("Bot card receipt processing failed:", error.message);
+    return ctx.reply("⚠️ دریافت رسید با مشکل مواجه شد. دوباره عکس رو ارسال کن یا /cancel رو بزن.");
+  }
+});
 
 bot.action("customer_kyc", async (ctx) => {
   const uid = String(ctx.from.id);
@@ -766,7 +882,7 @@ bot.action("card_info", async (ctx) => {
   const uid = String(ctx.from.id);
   if (!accountData.verified[uid]) return ctx.answerCbQuery("ابتدا باید احراز هویتت تأیید شود.", { show_alert:true });
   await ctx.answerCbQuery();
-  return ctx.reply(cardPaymentDetailsText());
+  return ctx.reply(cardPaymentDetailsText(uid));
 });
 
 bot.on("contact", async (ctx) => {
@@ -810,7 +926,7 @@ bot.command("verify", async (ctx) => {
   delete accountData.kycRequests[uid];
   saveAccountData();
   try {
-    await bot.telegram.sendMessage(uid, "✅ احراز هویت حساب Spider man شما تأیید شد.\n\nاز این به بعد می‌تونی اطلاعات کارت‌به‌کارت رو از بخش حساب کاربری ربات دریافت کنی. سقف هر واریزی ۴٬۰۰۰٬۰۰۰ تومان است.", Markup.inlineKeyboard([[Markup.button.callback("🏦 نمایش اطلاعات کارت‌به‌کارت", "card_info")]]));
+    await bot.telegram.sendMessage(uid, "✅ احراز هویت حساب Spider man شما تأیید شد.\n\n🔓 سقف روزانه کارت‌به‌کارت شما به ۴٬۰۰۰٬۰۰۰ تومان افزایش پیدا کرد. برای شارژ از گزینه «💳 افزایش موجودی» در منوی ربات استفاده کن.", Markup.inlineKeyboard([[Markup.button.callback("💳 افزایش موجودی", "wallet_topup")]]));
   } catch (error) {
     console.error("KYC approval notification failed:", error.message);
   }
@@ -891,11 +1007,101 @@ bot.command("help", (ctx) => ctx.reply(
   MAIN_MENU
 ));
 
-bot.hears("🟢 خرید TON", (ctx) => shopMessage(ctx, "🟢 خرید TON", "مقدار موردنظرت رو در سایت انتخاب کن و مراحل ثبت سفارش رو انجام بده."));
-bot.hears("🔵 فروش TON", (ctx) => shopMessage(ctx, "🔵 فروش TON", "برای ثبت درخواست فروش TON، وارد سایت شو و اطلاعات درخواستی رو با دقت وارد کن."));
-bot.hears("⭐ خرید استارز", (ctx) => shopMessage(ctx, "⭐ خرید Telegram Stars", "تعداد استارز موردنیازت رو انتخاب کن و یوزرنیم تلگرامت رو هنگام ثبت سفارش بررسی کن."));
-bot.hears("🎁 خرید گیفت", (ctx) => shopMessage(ctx, "🎁 خرید گیفت تلگرام", "گیفت موردنظرت رو در فروشگاه انتخاب کن و اطلاعات تحویل رو وارد کن."));
-bot.hears("💎 خرید پریمیوم", (ctx) => shopMessage(ctx, "💎 خرید Telegram Premium", "برای مشاهده گزینه‌ها و ثبت سفارش پریمیوم وارد فروشگاه شو."));
+const shopFlows = new Map();
+const SHOP_GIFTS = [
+  { key:"teddy", title:"گیفت تدی", stars:15, price:73000 },
+  { key:"rose", title:"گیفت رز", stars:25, price:130000 },
+  { key:"giftbox", title:"گیفت جعبه هدیه", stars:25, price:130000 },
+  { key:"cake", title:"گیفت کیک", stars:50, price:255000 },
+  { key:"diamond", title:"گیفت الماس", stars:100, price:485000 },
+  { key:"trophy", title:"گیفت جام", stars:1000, price:null }
+];
+function startShopFlow(ctx, kind, stage, data = {}) {
+  const uid = String(ctx.from.id);
+  topupFlows.delete(uid);
+  supportWaiting.delete(ctx.from.id);
+  shopFlows.set(uid, { kind, stage, data, startedAt:Date.now() });
+}
+function shopConfirmKeyboard() {
+  return Markup.inlineKeyboard([[Markup.button.callback("✅ ثبت سفارش", "shop:confirm"), Markup.button.callback("لغو", "shop:cancel")]]);
+}
+function shopPreview(flow, profile) {
+  const d = flow.data;
+  const lines = Object.entries(d).filter(([k]) => k !== "_total").map(([k,v]) => `• ${k}: ${v}`).join("\n");
+  return `🧾 پیش‌نمایش سفارش\n\n👤 ${[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "کاربر"}\n🆔 ${profile.id}\n🔗 ${profile.username ? "@"+profile.username : "بدون یوزرنیم"}\n\n${lines}\n\nاگه اطلاعات درسته، ثبت سفارش رو بزن. ❤️`;
+}
+async function createBotShopOrder(ctx, flow) {
+  const profile = publicProfile(ctx.from), id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+  const now = Date.now(), details = { ...flow.data, "ثبت از": "ربات تلگرام" };
+  const total = Number(flow.data._total || 0);
+  delete details._total;
+  const order = { id, userId:String(profile.id), profile, type:flow.kind, details, total:total > 0 ? total : null,
+    status:"pending", paymentStatus:total > 0 ? "awaiting_payment" : "quote_required", createdAt:now, updatedAt:now,
+    statusHistory:[{status:"pending",at:now}] };
+  orders.push(order); saveOrders();
+  const detailLines = Object.entries(details).map(([k,v]) => `• ${k}: ${v}`).join("\n");
+  const message = `🕷 سفارش جدید Spider man\n🧾 کد: ${id}\n👤 نام: ${[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}\n🆔 آیدی عددی: ${profile.id}\n🔗 یوزرنیم: ${profile.username ? "@"+profile.username : "ندارد"}\n🕒 زمان ثبت: ${new Date(now).toLocaleString("fa-IR", {timeZone:"Asia/Tehran"})}\n\n📦 نوع سفارش: ${flow.kind}\n${detailLines}\n\n💰 مبلغ: ${total > 0 ? total.toLocaleString("fa-IR") + " تومان" : "نیازمند استعلام مدیریت"}\n⏳ وضعیت: در انتظار بررسی`;
+  try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id,"pending")); }
+  catch (error) { console.error("Bot shop admin notification failed:", error.message); }
+  return id;
+}
+
+bot.hears("🟢 خرید TON", async (ctx) => {
+  startShopFlow(ctx,"خرید TON","amount");
+  return ctx.reply("🟢 خرید TON\n\nچه مقدار TON می‌خوای سفارش بدی؟\nمثلاً: 2.5\n\nبرای لغو /cancel رو بزن.");
+});
+bot.hears("🔵 فروش TON", async (ctx) => {
+  startShopFlow(ctx,"فروش TON","amount");
+  return ctx.reply("🔵 فروش TON\n\nمقدار TON که قصد فروشش رو داری وارد کن.\nنرخ تخمینی بر اساس نرخ بازار محاسبه می‌شه و تأیید نهایی بعد از بررسی تراکنشه.\n\nبرای لغو /cancel رو بزن.");
+});
+bot.hears("⭐ خرید استارز", async (ctx) => {
+  startShopFlow(ctx,"خرید Telegram Stars","stars_amount");
+  return ctx.reply("⭐ خرید استارز\n\nچند تا استارز نیاز داری؟\nحداقل سفارش ۵۰ استارزه.\n\nبرای لغو /cancel رو بزن.");
+});
+bot.hears("🎁 خرید گیفت", async (ctx) => {
+  return ctx.reply("🎁 کدوم گیفت رو می‌خوای؟", Markup.inlineKeyboard(SHOP_GIFTS.map(g => [Markup.button.callback(`${g.title} · ${g.stars}⭐`, `shop:gift:${g.key}`)])));
+});
+bot.hears("💎 خرید پریمیوم", async (ctx) => {
+  return ctx.reply("💎 انتخاب مدت پرمیوم\n\nفعلاً پرمیوم یک‌ماهه غیرفعاله؛ کدوم پلن رو می‌خوای؟", Markup.inlineKeyboard([
+    [Markup.button.callback("۳ ماهه · گیفت", "shop:premium:3")],
+    [Markup.button.callback("۶ ماهه · گیفت", "shop:premium:6")],
+    [Markup.button.callback("۱۲ ماهه · گیفت", "shop:premium:12")]
+  ]));
+});
+bot.hears("👛 باز کردن ولت TON", async (ctx) => {
+  const rate = await currentTonToman();
+  if (!rate?.rateToman) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
+  const price = Math.round(rate.rateToman * 0.1 + 20000);
+  startShopFlow(ctx,"درخواست باز کردن ولت TON","recipient",{"سرویس":"باز کردن ولت TON · شامل ۰٫۱ TON","مبلغ محاسبه‌شده":price.toLocaleString("fa-IR")+" تومان","_total":price});
+  return ctx.reply(`👛 درخواست باز کردن ولت TON\n💰 هزینه تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام یا آدرس ولتی که می‌خوای براش راهنمایی دریافت کنی رو بفرست.`);
+});
+
+bot.action(/^shop:gift:(teddy|rose|giftbox|cake|diamond|trophy)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const gift = SHOP_GIFTS.find(g => g.key === ctx.match[1]);
+  const rate = gift.price ? null : await currentTonToman();
+  if (!gift.price && (!rate?.rateToman || !rate?.tonUsd)) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
+  const price = gift.price || Math.round(1000 * rate.rateToman * (0.015 / rate.tonUsd) + 20 * 20000);
+  startShopFlow(ctx,`خرید ${gift.title}`,"recipient",{"گیفت":gift.title,"تعداد ستاره":gift.stars,"مبلغ":price.toLocaleString("fa-IR")+" تومان","_total":price});
+  return ctx.reply(`🎁 ${gift.title} انتخاب شد.\n💰 مبلغ: ${price.toLocaleString("fa-IR")} تومان\n\nحالا یوزرنیم تلگرام گیرنده رو بفرست (با @ یا بدون @).`);
+});
+bot.action(/^shop:premium:(3|6|12)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const months = ctx.match[1];
+  startShopFlow(ctx,`Telegram Premium ${months} ماهه (گیفت)`,"recipient",{"مدت":months+" ماه","روش تحویل":"گیفت","مبلغ":"استعلام از مدیریت","_total":0});
+  return ctx.reply("💎 یوزرنیم تلگرام گیرنده پرمیوم رو بفرست (با @ یا بدون @). قیمت نهایی بعد از استعلام مدیریت اعلام می‌شه.");
+});
+bot.action("shop:cancel", async (ctx) => { shopFlows.delete(String(ctx.from.id)); await ctx.answerCbQuery("لغو شد"); return ctx.reply("درخواست لغو شد. هر وقت خواستی از منوی اصلی شروع کن. 🕷", MAIN_MENU); });
+bot.action("shop:confirm", async (ctx) => {
+  const uid = String(ctx.from.id), flow = shopFlows.get(uid);
+  if (!flow || flow.stage !== "confirm") return ctx.answerCbQuery("سفارشی برای ثبت پیدا نکردم.");
+  await ctx.answerCbQuery();
+  try {
+    const id = await createBotShopOrder(ctx, flow);
+    shopFlows.delete(uid);
+    return ctx.reply(`✅ سفارشت ثبت شد!\n\n🧾 کد پیگیری: ${id}\n⏳ وضعیت: در انتظار بررسی مدیریت\n\nنتیجه از همین ربات بهت اطلاع داده می‌شه. ❤️`, MAIN_MENU);
+  } catch (error) { console.error("Bot order creation failed:",error.message); return ctx.reply("⚠️ ثبت سفارش انجام نشد. کمی بعد دوباره تلاش کن."); }
+});
 
 bot.hears("📦 پیگیری سفارش", async (ctx) => {
   const mine = orders
@@ -924,7 +1130,87 @@ bot.hears("☎️ پشتیبانی", async (ctx) => {
 
 bot.command("cancel", (ctx) => {
   supportWaiting.delete(ctx.from.id);
-  return ctx.reply("درخواست ارسال پیام به پشتیبانی لغو شد. هر زمان خواستی از منوی اصلی انتخاب کن.", MAIN_MENU);
+  topupFlows.delete(String(ctx.from.id));
+  shopFlows.delete(String(ctx.from.id));
+  return ctx.reply("درخواست لغو شد. هر وقت خواستی از منوی اصلی شروع کن. 🕷", MAIN_MENU);
+});
+
+bot.on("text", async (ctx, next) => {
+  const uid = String(ctx.from.id), flow = topupFlows.get(uid);
+  if (!flow) return next();
+  const value = String(ctx.message.text || "").trim();
+  if (value.startsWith("/")) return next();
+  if (flow.stage === "amount" && flow.method === "card") {
+    const amount = parseBotNumber(value);
+    if (!Number.isSafeInteger(amount) || amount < 10000) return ctx.reply("⚠️ مبلغ معتبر نیست. مبلغ رو به تومان و حداقل ۱۰٬۰۰۰ وارد کن.");
+    const remaining = Math.max(0, cardTopupDailyLimit(uid) - cardTopupUsedToday(uid));
+    if (amount > remaining) return ctx.reply(`⛔ مبلغ واردشده بیشتر از سقف باقی‌مانده امروز شماست.\nسقف باقی‌مانده: ${remaining.toLocaleString("fa-IR")} تومان\n\n🔐 برای افزایش سقف کارت‌به‌کارت، احراز هویت حساب کاربری لازمه.`, Markup.inlineKeyboard([[Markup.button.callback("🔐 درخواست احراز هویت", "customer_kyc")]]));
+    flow.amountToman = amount; flow.stage = "receipt"; topupFlows.set(uid, flow);
+    return ctx.reply(`📸 مبلغ ${amount.toLocaleString("fa-IR")} تومان ثبت شد.\n\nحالا تصویر واضح رسید کارت‌به‌کارت رو به‌صورت عکس ارسال کن. اطلاعات مبلغ، تاریخ و وضعیت موفق تراکنش باید خوانا باشه. شارژ پس از بررسی مدیریت انجام می‌شه.`);
+  }
+  if (flow.stage === "amount" && flow.method === "ton") {
+    const amountTon = parseBotNumber(value);
+    if (!Number.isFinite(amountTon) || amountTon <= 0 || amountTon > 100000) return ctx.reply("⚠️ مقدار TON معتبر نیست؛ مثل 2.5 وارد کن.");
+    const rate = await currentTonToman();
+    if (!rate?.rateToman) return ctx.reply("⚠️ نرخ TON فعلاً در دسترس نیست. چند لحظه بعد دوباره تلاش کن.");
+    flow.amountTon = amountTon; flow.rateToman = rate.rateToman; flow.amountToman = Math.round(amountTon * rate.rateToman); flow.stage = "tx"; topupFlows.set(uid, flow);
+    return ctx.reply(`◈ مقدار: ${amountTon} TON\n💱 نرخ محاسبه: ${rate.rateToman.toLocaleString("fa-IR")} تومان\n💰 ارزش تقریبی شارژ: ${flow.amountToman.toLocaleString("fa-IR")} تومان\n\nحالا TX Hash تراکنش رو ارسال کن.`);
+  }
+  if (flow.stage === "tx" && flow.method === "ton") {
+    if (value.length < 20 || value.length > 180) return ctx.reply("⚠️ TX Hash معتبر به نظر نمی‌رسه؛ مقدار کامل شناسه تراکنش رو بفرست.");
+    const result = await createBotTopup(ctx, "ton", flow.amountToman, `${flow.amountTon} TON (حدود ${flow.amountToman.toLocaleString("fa-IR")} تومان)`, `TX: ${value} | ثبت از ربات`);
+    topupFlows.delete(uid);
+    return ctx.reply(`✅ درخواست شارژ TON ثبت شد.\n\n🧾 کد پیگیری: ${result.id}\n◈ مقدار: ${flow.amountTon} TON\n💰 مبلغ محاسبه‌شده: ${flow.amountToman.toLocaleString("fa-IR")} تومان\n⏳ وضعیت: در انتظار بررسی تراکنش توسط مدیریت.`, MAIN_MENU);
+  }
+  return next();
+});
+
+bot.on("text", async (ctx, next) => {
+  const uid = String(ctx.from.id), flow = shopFlows.get(uid);
+  if (!flow) return next();
+  const value = String(ctx.message.text || "").trim();
+  if (value.startsWith("/")) return next();
+  const num = parseBotNumber(value);
+  if (flow.stage === "amount" && (flow.kind === "خرید TON" || flow.kind === "فروش TON")) {
+    if (!Number.isFinite(num) || num <= 0 || num > 100000 || (flow.kind === "فروش TON" && num < 0.01)) return ctx.reply("⚠️ مقدار واردشده معتبر نیست. مقدار TON رو دوباره وارد کن.");
+    const rate = await currentTonToman();
+    if (!rate?.rateToman) return ctx.reply("⚠️ نرخ بازار TON فعلاً در دسترس نیست. چند لحظه بعد دوباره تلاش کن.");
+    const total = flow.kind === "خرید TON" ? Math.round(num * (rate.rateToman + 20000)) : Math.round(num * rate.rateToman);
+    flow.data = { "مقدار": num + " TON", "نرخ بازار هر TON": rate.rateToman.toLocaleString("fa-IR") + " تومان", "مبلغ تخمینی": total.toLocaleString("fa-IR") + " تومان", _total: total };
+    if (flow.kind === "خرید TON") { flow.stage = "wallet"; shopFlows.set(uid,flow); return ctx.reply(`🟢 مقدار: ${num} TON\n💰 مبلغ تقریبی: ${total.toLocaleString("fa-IR")} تومان\n\nآدرس ولتی که می‌خوای TON بهش ارسال بشه رو بفرست.`); }
+    flow.stage = "tx"; shopFlows.set(uid,flow);
+    return ctx.reply(`🔵 مقدار: ${num} TON\n💰 مبلغ تخمینی فروش: ${total.toLocaleString("fa-IR")} تومان\n\nبعد از انجام انتقال به آدرس اعلام‌شده در سایت/پشتیبانی، TX Hash رو بفرست تا مدیریت تراکنش رو بررسی کنه. فعلاً هیچ انتقالی به آدرس ناشناس انجام نده.`);
+  }
+  if (flow.stage === "wallet" && flow.kind === "خرید TON") {
+    if (value.length < 20 || value.length > 150) return ctx.reply("⚠️ آدرس ولت معتبر به نظر نمی‌رسه؛ آدرس کامل رو دوباره بفرست.");
+    flow.data["آدرس ولت دریافت‌کننده"] = value; flow.stage = "memo"; shopFlows.set(uid,flow);
+    return ctx.reply("📝 اگر ولتت Memo یا Comment لازم داره، همین‌جا بفرست. اگر لازم نداره، کلمه «ندارد» رو بفرست.");
+  }
+  if (flow.stage === "memo" && flow.kind === "خرید TON") {
+    flow.data["کامنت / Memo"] = value.slice(0,180); flow.stage = "confirm"; shopFlows.set(uid,flow);
+    return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
+  }
+  if (flow.stage === "tx" && flow.kind === "فروش TON") {
+    if (value.length < 20 || value.length > 180) return ctx.reply("⚠️ TX Hash کامل رو وارد کن تا مدیریت بتونه تراکنش رو بررسی کنه.");
+    flow.data["TX Hash"] = value; flow.stage = "confirm"; shopFlows.set(uid,flow);
+    return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
+  }
+  if (flow.stage === "stars_amount" && flow.kind === "خرید Telegram Stars") {
+    if (!Number.isSafeInteger(num) || num < 50 || num > 1000000) return ctx.reply("⚠️ تعداد معتبر نیست. حداقل خرید ۵۰ استارزه؛ عدد رو دوباره بفرست.");
+    const rate = await currentTonToman();
+    if (!rate?.rateToman || !rate.tonUsd) return ctx.reply("⚠️ نرخ بازار برای محاسبه استارز در دسترس نیست. کمی بعد امتحان کن.");
+    const price = Math.round(num * rate.rateToman * (0.015 / rate.tonUsd) + Math.ceil(num / 50) * 20000);
+    flow.data = { "تعداد استارز": num, "مبلغ محاسبه‌شده": price.toLocaleString("fa-IR") + " تومان", _total: price };
+    flow.stage = "recipient"; shopFlows.set(uid,flow);
+    return ctx.reply(`⭐ تعداد: ${num}\n💰 مبلغ تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام گیرنده رو بفرست (با @ یا بدون @).`);
+  }
+  if (flow.stage === "recipient") {
+    if (value.length < 3 || value.length > 64) return ctx.reply("⚠️ یوزرنیم معتبر وارد کن؛ مثلاً @username.");
+    flow.data["یوزرنیم گیرنده"] = value.startsWith("@") ? value : "@" + value;
+    flow.stage = "confirm"; shopFlows.set(uid,flow);
+    return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
+  }
+  return next();
 });
 
 bot.on("text", async (ctx, next) => {
