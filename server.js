@@ -1072,6 +1072,17 @@ function tonSellTransferKeyboard(amountTon) {
 function shopConfirmKeyboard() {
   return Markup.inlineKeyboard([[Markup.button.callback("✅ ثبت سفارش", "shop:confirm"), Markup.button.callback("لغو", "shop:cancel")]]);
 }
+function starsPriceBreakdown(amount, rate) {
+  const marketPerStar = rate.rateToman * (0.015 / rate.tonUsd);
+  const marketTotal = Math.round(amount * marketPerStar);
+  const serviceFee = Math.ceil(amount / 50) * 20000;
+  const total = Math.round(marketTotal + serviceFee);
+  return { marketPerStar, marketTotal, serviceFee, total, blocks:Math.ceil(amount / 50) };
+}
+function quoteUpdatedLabel(rate) {
+  const time = new Date(rate.updatedAt || Date.now()).toLocaleTimeString("fa-IR", { hour:"2-digit", minute:"2-digit", timeZone:"Asia/Tehran" });
+  return `${time}${rate.stale ? " · آخرین نرخ ذخیره‌شده (داده زنده موقتاً در دسترس نیست)" : " · نرخ تازه‌شده بازار"}`;
+}
 function shopPreview(flow, profile) {
   const d = flow.data;
   const lines = Object.entries(d).filter(([k]) => k !== "_total").map(([k,v]) => `• ${k}: ${v}`).join("\n");
@@ -1115,7 +1126,9 @@ async function createBotShopOrder(ctx, flow) {
 
 bot.hears("🟢 خرید TON", async (ctx) => {
   startShopFlow(ctx,"خرید TON","amount");
-  return ctx.reply("🟢 خرید TON\n\nچه مقدار TON می‌خوای سفارش بدی؟\nمثلاً: 2.5\n\nبرای لغو /cancel رو بزن.");
+  const rate = await currentTonToman();
+  if (!rate?.rateToman) return ctx.reply("🟢 برای خرید TON آماده‌ای؟\n\nفعلاً دریافت نرخ بازار با مشکل روبه‌رو شده. چند لحظه دیگه دوباره امتحان کن؛ قبل از ثبت سفارش، مبلغ دقیق بهت نمایش داده می‌شه. ❤️", MAIN_MENU);
+  return ctx.reply(`🟢 خرید TON از Spider man\n\n📊 نرخ روز بازار: هر ۱ TON حدود ${rate.rateToman.toLocaleString("fa-IR")} تومان\n🕒 بروزرسانی: ${quoteUpdatedLabel(rate)}\n💰 نرخ فروش فروشگاه: هر ۱ TON حدود ${(rate.rateToman + 20000).toLocaleString("fa-IR")} تومان\n\n✍️ مقدار TON موردنظرت رو وارد کن؛ مثلاً 2.5\nبعدش مبلغ تقریبی، آدرس ولت و جزئیات سفارش رو مرحله‌به‌مرحله ازت می‌گیریم.\n\n↩️ برای لغو هر زمان /cancel رو بفرست.`, MAIN_MENU);
 });
 bot.hears("🔵 فروش TON", async (ctx) => {
   startShopFlow(ctx,"فروش TON","amount");
@@ -1125,7 +1138,12 @@ bot.hears("🔵 فروش TON", async (ctx) => {
 });
 bot.hears("⭐ خرید استارز", async (ctx) => {
   startShopFlow(ctx,"خرید Telegram Stars","stars_amount");
-  return ctx.reply("⭐ خرید استارز\n\nچند تا استارز نیاز داری؟\nحداقل سفارش ۵۰ استارزه.\n\nبرای لغو /cancel رو بزن.");
+  const rate = await currentTonToman(true);
+  if (!rate?.rateToman || !rate.tonUsd) {
+    return ctx.reply("⭐ خوش اومدی به بخش خرید Telegram Stars!\n\nبرای اینکه قیمت رو دقیق و بر اساس نرخ روز حساب کنیم، فعلاً باید چند لحظه صبر کنیم تا اطلاعات بازار دریافت بشه. لطفاً کمی بعد دوباره روی «خرید استارز» بزن. ❤️", MAIN_MENU);
+  }
+  const sample = starsPriceBreakdown(50, rate);
+  return ctx.reply(`⭐ خرید Telegram Stars از Spider man\n\n✨ استارز برای هدیه‌دادن، خرید امکانات تلگرام و استفاده از قابلیت‌های مختلف تلگرام کاربرد داره.\n\n📌 حداقل سفارش: ۵۰ استارز\n📊 مبنای قیمت: نرخ روز TON و معادل دلاری هر استارز\n💱 ارزش روز ۵۰ استارز: ${sample.marketTotal.toLocaleString("fa-IR")} تومان\n🛍 هزینه خدمات و ثبت سفارش: ${sample.serviceFee.toLocaleString("fa-IR")} تومان\n💰 قیمت نهایی ۵۰ استارز: ${sample.total.toLocaleString("fa-IR")} تومان\n\n🕒 آخرین بروزرسانی نرخ: ${quoteUpdatedLabel(rate)}\n\n✍️ حالا تعداد استارز موردنیازت رو به عدد وارد کن؛ مثلاً ۵۰ یا ۱۰۰. بعد از واردکردن تعداد، ریز محاسبه و مبلغ نهایی رو قبل از ثبت سفارش بهت نشون می‌دیم.\n\n↩️ برای لغو، /cancel رو بفرست. ❤️`);
 });
 bot.hears("🎁 خرید گیفت", async (ctx) => {
   return ctx.reply("🎁 کدوم گیفت رو می‌خوای؟", Markup.inlineKeyboard(SHOP_GIFTS.map(g => [Markup.button.callback(`${g.title} · ${g.stars}⭐`, `shop:gift:${g.key}`)])));
@@ -1152,13 +1170,13 @@ bot.action(/^shop:gift:(teddy|rose|giftbox|cake|diamond|trophy)$/, async (ctx) =
   if (!gift.price && (!rate?.rateToman || !rate?.tonUsd)) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
   const price = gift.price || Math.round(1000 * rate.rateToman * (0.015 / rate.tonUsd) + 20 * 20000);
   startShopFlow(ctx,`خرید ${gift.title}`,"recipient",{"گیفت":gift.title,"تعداد ستاره":gift.stars,"مبلغ":price.toLocaleString("fa-IR")+" تومان","_total":price});
-  return ctx.reply(`🎁 ${gift.title} انتخاب شد.\n💰 مبلغ: ${price.toLocaleString("fa-IR")} تومان\n\nحالا یوزرنیم تلگرام گیرنده رو بفرست (با @ یا بدون @).`);
+  return ctx.reply(`🎁 انتخابت ثبت شد: ${gift.title}\n⭐ تعداد ستاره گیفت: ${gift.stars.toLocaleString("fa-IR")}\n💰 مبلغ سفارش: ${price.toLocaleString("fa-IR")} تومان\n\n📨 حالا یوزرنیم تلگرام گیرنده رو بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، خلاصه سفارش رو برای تأیید بهت نشون می‌دیم. ❤️`);
 });
 bot.action(/^shop:premium:(3|6|12)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const months = ctx.match[1];
   startShopFlow(ctx,`Telegram Premium ${months} ماهه (گیفت)`,"recipient",{"مدت":months+" ماه","روش تحویل":"گیفت","مبلغ":"استعلام از مدیریت","_total":0});
-  return ctx.reply("💎 یوزرنیم تلگرام گیرنده پرمیوم رو بفرست (با @ یا بدون @). قیمت نهایی بعد از استعلام مدیریت اعلام می‌شه.");
+  return ctx.reply("💎 عالیه! پلن تلگرام پرمیوم به‌صورت گیفت انتخاب شد.\n\n📨 لطفاً یوزرنیم تلگرام گیرنده رو با @ یا بدون @ بفرست.\n💰 قیمت نهایی بعد از استعلام مدیریت اعلام می‌شه و قبل از ثبت قطعی، برای تأیید بهت اطلاع می‌دیم. ❤️");
 });
 bot.action("ton_sell:transferred", async (ctx) => {
   const uid = String(ctx.from.id), flow = shopFlows.get(uid);
@@ -1256,16 +1274,23 @@ function formatVolume(value) {
   return Number(value).toLocaleString("fa-IR", { maximumFractionDigits: 2 }) + " تومان";
 }
 function extractGroupQuote(text) {
-  const raw = normalizeGroupDigits(text).toLowerCase();
-  const hasTon = /(?:\bton\b|تون|تن\b)/i.test(raw);
-  const hasStars = /(?:\bstars?\b|استارز|ستاره)/i.test(raw);
-  if (!hasTon && !hasStars) return null;
-  const match = raw.match(/(?:^|\s)(\d+(?:\.\d+)?)(?=\s|$)/);
-  const amount = match ? Number(match[1]) : (hasStars ? 50 : 1);
-  if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000) return null;
-  if (hasTon && hasStars) return null;
-  if (hasTon && amount <= 100000) return { type: "ton", amount };
-  if (hasStars && Number.isSafeInteger(amount)) return { type: "stars", amount };
+  // فقط پیام کوتاهِ «عدد + واحد» پاسخ داده شود؛ وجود کلمه TON/استارز
+  // در متن‌های عادی یا جمله‌های طولانی نباید باعث پاسخ خودکار شود.
+  const raw = normalizeGroupDigits(text).trim().toLowerCase();
+  const tonMatch = raw.match(/^(\d+(?:\.\d+)?)\s*(?:ton|تون|تن)$/i);
+  if (tonMatch) {
+    const amount = Number(tonMatch[1]);
+    return Number.isFinite(amount) && amount > 0 && amount <= 100000
+      ? { type: "ton", amount }
+      : null;
+  }
+  const starsMatch = raw.match(/^(\d+)\s*(?:stars?|استارز|ستاره)$/i);
+  if (starsMatch) {
+    const amount = Number(starsMatch[1]);
+    return Number.isSafeInteger(amount) && amount > 0 && amount <= 1000000
+      ? { type: "stars", amount }
+      : null;
+  }
   return null;
 }
 async function buildGroupQuoteText(request) {
@@ -1396,7 +1421,7 @@ bot.on("text", async (ctx, next) => {
     if (!rate?.rateToman) return ctx.reply("⚠️ نرخ بازار TON فعلاً در دسترس نیست. چند لحظه بعد دوباره تلاش کن.");
     const total = flow.kind === "خرید TON" ? Math.round(num * (rate.rateToman + 20000)) : Math.round(num * rate.rateToman);
     flow.data = { "مقدار": num + " TON", "نرخ بازار هر TON": rate.rateToman.toLocaleString("fa-IR") + " تومان", "مبلغ تخمینی": total.toLocaleString("fa-IR") + " تومان", _total: total };
-    if (flow.kind === "خرید TON") { flow.stage = "wallet"; shopFlows.set(uid,flow); return ctx.reply(`🟢 مقدار: ${num} TON\n💰 مبلغ تقریبی: ${total.toLocaleString("fa-IR")} تومان\n\nآدرس ولتی که می‌خوای TON بهش ارسال بشه رو بفرست.`); }
+    if (flow.kind === "خرید TON") { flow.stage = "wallet"; shopFlows.set(uid,flow); return ctx.reply(`✅ مقدار سفارش ثبت شد: ${num} TON\n💰 مبلغ تقریبی: ${total.toLocaleString("fa-IR")} تومان\n\n📥 حالا آدرس کیف پول TON که می‌خوای ارز بهش ارسال بشه رو بفرست. لطفاً آدرس رو با دقت بررسی کن تا اشتباهی پیش نیاد.\n\nهر وقت خواستی هم می‌تونی با /cancel فرایند رو لغو کنی. ❤️`); }
     flow.data["نرخ فروش هر TON"] = rate.rateToman.toLocaleString("fa-IR") + " تومان";
     flow.data["آدرس مقصد"] = TON_SELL_WALLET;
     flow.data["_amountTon"] = num;
@@ -1406,7 +1431,7 @@ bot.on("text", async (ctx, next) => {
   if (flow.stage === "wallet" && flow.kind === "خرید TON") {
     if (value.length < 20 || value.length > 150) return ctx.reply("⚠️ آدرس ولت معتبر به نظر نمی‌رسه؛ آدرس کامل رو دوباره بفرست.");
     flow.data["آدرس ولت دریافت‌کننده"] = value; flow.stage = "memo"; shopFlows.set(uid,flow);
-    return ctx.reply("📝 اگر ولتت Memo یا Comment لازم داره، همین‌جا بفرست. اگر لازم نداره، کلمه «ندارد» رو بفرست.");
+    return ctx.reply("📝 یه مورد دیگه مونده!\n\nاگر کیف پولت برای دریافت TON به Memo یا Comment نیاز داره، همون متن رو اینجا بفرست. اگر نیازی نداره، فقط بنویس «ندارد».\n\n⚠️ اگر مطمئن نیستی، قبل از ثبت سفارش از پشتیبانی راهنمایی بگیر.");
   }
   if (flow.stage === "memo" && flow.kind === "خرید TON") {
     flow.data["کامنت / Memo"] = value.slice(0,180); flow.stage = "confirm"; shopFlows.set(uid,flow);
@@ -1415,12 +1440,12 @@ bot.on("text", async (ctx, next) => {
   if (flow.kind === "فروش TON" && flow.stage === "bank_first") {
     if (value.length < 2 || value.length > 60 || /\d/.test(value)) return ctx.reply("⚠️ نام معتبر وارد کن.");
     flow.bankFirst = value; flow.stage = "bank_last"; shopFlows.set(uid,flow);
-    return ctx.reply("نام خانوادگی صاحب کارت رو وارد کن:");
+    return ctx.reply("ممنون 🌷 حالا نام خانوادگی صاحب کارت رو دقیقاً مطابق کارت بانکی وارد کن:");
   }
   if (flow.kind === "فروش TON" && flow.stage === "bank_last") {
     if (value.length < 2 || value.length > 60 || /\d/.test(value)) return ctx.reply("⚠️ نام خانوادگی معتبر وارد کن.");
     flow.bankLast = value; flow.stage = "bank_card"; shopFlows.set(uid,flow);
-    return ctx.reply("شماره کارت ۱۶ رقمی به نام خودت رو بدون فاصله یا با فاصله وارد کن. رمز، CVV2 و کد پیامکی رو ارسال نکن.");
+    return ctx.reply("💳 حالا شماره کارت ۱۶ رقمی به نام خودت رو وارد کن. می‌تونی با فاصله یا بدون فاصله بفرستی.\n\n🔐 نکته امنیتی مهم: فقط شماره کارت لازمه؛ رمز کارت، CVV2، تاریخ انقضا و کد پیامکی رو به هیچ‌کس نده.");
   }
   if (flow.kind === "فروش TON" && flow.stage === "bank_card") {
     const card = value.replace(/[\s-]/g, "");
@@ -1432,10 +1457,18 @@ bot.on("text", async (ctx, next) => {
     if (!Number.isSafeInteger(num) || num < 50 || num > 1000000) return ctx.reply("⚠️ تعداد معتبر نیست. حداقل خرید ۵۰ استارزه؛ عدد رو دوباره بفرست.");
     const rate = await currentTonToman();
     if (!rate?.rateToman || !rate.tonUsd) return ctx.reply("⚠️ نرخ بازار برای محاسبه استارز در دسترس نیست. کمی بعد امتحان کن.");
-    const price = Math.round(num * rate.rateToman * (0.015 / rate.tonUsd) + Math.ceil(num / 50) * 20000);
-    flow.data = { "تعداد استارز": num, "مبلغ محاسبه‌شده": price.toLocaleString("fa-IR") + " تومان", _total: price };
+    const pricing = starsPriceBreakdown(num, rate);
+    const price = pricing.total;
+    flow.data = {
+      "تعداد استارز": num,
+      "ارزش روز استارز": pricing.marketTotal.toLocaleString("fa-IR") + " تومان",
+      "هزینه خدمات": pricing.serviceFee.toLocaleString("fa-IR") + " تومان",
+      "مبلغ نهایی": price.toLocaleString("fa-IR") + " تومان",
+      "زمان محاسبه نرخ": quoteUpdatedLabel(rate),
+      _total: price
+    };
     flow.stage = "recipient"; shopFlows.set(uid,flow);
-    return ctx.reply(`⭐ تعداد: ${num}\n💰 مبلغ تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام گیرنده رو بفرست (با @ یا بدون @).`);
+    return ctx.reply(`🧾 جزئیات قیمت سفارش استارزت\n\n⭐ تعداد درخواستی: ${num.toLocaleString("fa-IR")} استارز\n📊 ارزش روز استارزها: ${pricing.marketTotal.toLocaleString("fa-IR")} تومان\n🛍 هزینه خدمات و ثبت سفارش: ${pricing.serviceFee.toLocaleString("fa-IR")} تومان\n💰 مبلغ نهایی: ${price.toLocaleString("fa-IR")} تومان\n\n🕒 زمان محاسبه نرخ: ${quoteUpdatedLabel(rate)}\n📌 هزینه خدمات به‌ازای هر بسته ۵۰تایی محاسبه می‌شه؛ برای همین تعداد بسته‌ها در مبلغ نهایی اثر داره.\n\n📨 حالا یوزرنیم تلگرام شخصی که قراره استارزها رو دریافت کنه بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، همه جزئیات سفارش رو دوباره بهت نشون می‌دیم. ❤️`);
   }
   if (flow.stage === "recipient") {
     if (value.length < 3 || value.length > 64) return ctx.reply("⚠️ یوزرنیم معتبر وارد کن؛ مثلاً @username.");
