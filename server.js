@@ -100,7 +100,7 @@ function saveOrders() {
 }
 
 const EXTRA_FILE = path.join(process.cwd(), "spider-account-data.json");
-let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {} };
+let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {}, coupons: {}, couponUsed: {} };
 try {
   if (fs.existsSync(EXTRA_FILE)) {
     const saved = JSON.parse(fs.readFileSync(EXTRA_FILE, "utf8"));
@@ -114,7 +114,9 @@ try {
       phones: saved.phones && typeof saved.phones === "object" ? saved.phones : {},
       profiles: saved.profiles && typeof saved.profiles === "object" ? saved.profiles : {},
       verified: saved.verified && typeof saved.verified === "object" ? saved.verified : {},
-      kycRequests: saved.kycRequests && typeof saved.kycRequests === "object" ? saved.kycRequests : {}
+      kycRequests: saved.kycRequests && typeof saved.kycRequests === "object" ? saved.kycRequests : {},
+      coupons: saved.coupons && typeof saved.coupons === "object" ? saved.coupons : {},
+      couponUsed: saved.couponUsed && typeof saved.couponUsed === "object" ? saved.couponUsed : {}
     };
   }
 } catch (err) { console.error("Could not read account database:", err.message); }
@@ -914,6 +916,81 @@ bot.on("contact", async (ctx) => {
   await ctx.reply("برای دفعات بعد هم کافیه از منوی ربات «حساب کاربری» رو انتخاب کنی. ❤️", MAIN_MENU);
 });
 
+
+// ---------- Discount / coupon management ----------
+const adminDiscountFlows = new Map();
+function isAdmin(ctx) { return String(ctx.from?.id) === String(ADMIN_CHAT_ID); }
+function discountPanelText() {
+  const coupons = Object.values(accountData.coupons || {});
+  const active = coupons.filter(c => c.active);
+  const rows = active.slice(0, 15).map(c => `• ${c.code}: ${Number(c.amount).toLocaleString("fa-IR")} تومان | ${c.used || 0}${c.maxUses ? `/${c.maxUses}` : ""} استفاده`).join("\n");
+  return `🎟 پنل مدیریت تخفیف Spider man\n\nکدهای فعال: ${active.length}\n${rows || "فعلاً کدی ساخته نشده."}\n\nاز دکمه‌های زیر استفاده کن:`;
+}
+function discountPanelKeyboard() {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback("➕ ساخت کد تخفیف", "discount:create")],
+    [Markup.button.callback("📋 مشاهده کدها", "discount:list"), Markup.button.callback("🗑 حذف کد", "discount:delete")],
+    [Markup.button.callback("🔄 بروزرسانی پنل", "discount:refresh")]
+  ]);
+}
+bot.command("discounts", async ctx => {
+  if (!isAdmin(ctx)) return ctx.reply("⛔ این پنل فقط برای مدیر فعاله.");
+  return ctx.reply(discountPanelText(), discountPanelKeyboard());
+});
+bot.action(/^discount:(refresh|list)$/, async ctx => {
+  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی غیرمجاز");
+  await ctx.answerCbQuery();
+  return ctx.editMessageText(discountPanelText(), discountPanelKeyboard()).catch(() => ctx.reply(discountPanelText(), discountPanelKeyboard()));
+});
+bot.action("discount:create", async ctx => {
+  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی غیرمجاز");
+  await ctx.answerCbQuery();
+  adminDiscountFlows.set(String(ctx.from.id), {stage:"code"});
+  return ctx.reply("✍️ کد تخفیف دلخواه رو بفرست.\nمثلاً: SPIDER20\n\nبرای لغو /cancel رو بزن.");
+});
+bot.action("discount:delete", async ctx => {
+  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی غیرمجاز");
+  await ctx.answerCbQuery();
+  adminDiscountFlows.set(String(ctx.from.id), {stage:"delete"});
+  return ctx.reply("کدی که می‌خوای غیرفعال بشه رو بفرست:");
+});
+bot.on("text", async (ctx, next) => {
+  const uid = String(ctx.from.id), state = adminDiscountFlows.get(uid);
+  if (!state || !isAdmin(ctx)) return next();
+  const value = String(ctx.message.text || "").trim();
+  if (value === "/cancel") { adminDiscountFlows.delete(uid); return ctx.reply("فرایند لغو شد.", discountPanelKeyboard()); }
+  if (state.stage === "code") {
+    const code = value.toUpperCase();
+    if (!/^[A-Z0-9_-]{3,24}$/.test(code)) return ctx.reply("⚠️ کد باید ۳ تا ۲۴ کاراکتر و فقط شامل حروف انگلیسی، عدد، خط تیره یا زیرخط باشه.");
+    if (accountData.coupons[code]?.active) return ctx.reply("این کد از قبل فعاله. یه کد دیگه بفرست.");
+    state.code = code; state.stage = "amount";
+    return ctx.reply("💰 مبلغ تخفیف رو به تومان وارد کن؛ مثلاً 25000");
+  }
+  if (state.stage === "amount") {
+    const amount = Number(value.replace(/[,\s٬]/g, ""));
+    if (!Number.isSafeInteger(amount) || amount < 1000 || amount > 100000000) return ctx.reply("⚠️ مبلغ معتبر نیست. عددی بین ۱٬۰۰۰ تا ۱۰۰٬۰۰۰٬۰۰۰ تومان وارد کن.");
+    state.amount = amount; state.stage = "limit";
+    return ctx.reply("🔢 حداکثر تعداد استفاده از این کد رو وارد کن.\nبرای نامحدود بنویس 0.");
+  }
+  if (state.stage === "limit") {
+    const maxUses = Number(value);
+    if (!Number.isSafeInteger(maxUses) || maxUses < 0 || maxUses > 1000000) return ctx.reply("⚠️ تعداد معتبر نیست؛ عدد صفر یا بیشتر وارد کن.");
+    accountData.coupons[state.code] = {code:state.code, amount:state.amount, maxUses, used:0, active:true, createdAt:Date.now(), createdBy:uid};
+    try { saveAccountData(); } catch (e) { delete accountData.coupons[state.code]; adminDiscountFlows.delete(uid); return ctx.reply("⚠️ ذخیره کد انجام نشد. دوباره تلاش کن."); }
+    adminDiscountFlows.delete(uid);
+    return ctx.reply(`✅ کد تخفیف ساخته شد!\n\n🎟 کد: ${state.code}\n💸 مبلغ: ${state.amount.toLocaleString("fa-IR")} تومان\n🔢 سقف استفاده: ${maxUses ? maxUses.toLocaleString("fa-IR") : "نامحدود"}`, discountPanelKeyboard());
+  }
+  if (state.stage === "delete") {
+    const code = value.toUpperCase(), coupon = accountData.coupons[code];
+    if (!coupon || !coupon.active) return ctx.reply("این کد فعال پیدا نشد. دوباره کد رو بفرست یا /cancel بزن.");
+    coupon.active = false;
+    try { saveAccountData(); } catch (e) { coupon.active = true; adminDiscountFlows.delete(uid); return ctx.reply("⚠️ ذخیره تغییرات انجام نشد."); }
+    adminDiscountFlows.delete(uid);
+    return ctx.reply(`🗑 کد ${code} غیرفعال شد.`, discountPanelKeyboard());
+  }
+  return next();
+});
+
 bot.command("verify", async (ctx) => {
   if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.reply("⛔ این دستور فقط برای مدیر فعاله.");
   const uid = String(ctx.message.text || "").trim().split(/\s+/)[1] || "";
@@ -1093,6 +1170,10 @@ async function createBotShopOrder(ctx, flow) {
   const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
   const now = Date.now(), details = { ...flow.data, "ثبت از": "ربات تلگرام" };
   const total = Number(flow.data._total || 0);
+  const coupon = flow.coupon ? accountData.coupons?.[flow.coupon.code] : null;
+  if (flow.coupon && (!coupon || !coupon.active || (accountData.couponUsed?.[flow.coupon.code] || []).includes(uid) || (coupon.maxUses && Number(coupon.used || 0) >= coupon.maxUses))) {
+    const err = new Error("کد تخفیف دیگر قابل استفاده نیست. سفارش رو دوباره بررسی کن."); err.code = "COUPON_INVALID"; throw err;
+  }
   delete details._total;
   // Every fixed-price customer order uses the wallet, except TON sell requests and quote-required orders.
   const isSale = String(flow.kind || "").includes("فروش TON");
@@ -1111,10 +1192,20 @@ async function createBotShopOrder(ctx, flow) {
     accountData.ledger.push({id:"LD"+id,userId:uid,type:"purchase",amount:-total,orderId:id,description:`پرداخت ${flow.kind} از موجودی کیف پول`,createdAt:now});
   }
   orders.push(order);
-  try { if (shouldDebit) saveAccountData(); saveOrders(); }
+  if (flow.coupon && coupon) {
+    coupon.used = Number(coupon.used || 0) + 1;
+    accountData.couponUsed ||= {};
+    accountData.couponUsed[flow.coupon.code] ||= [];
+    accountData.couponUsed[flow.coupon.code].push(uid);
+  }
+  try { if (shouldDebit || flow.coupon) saveAccountData(); saveOrders(); }
   catch (persistError) {
     orders.pop();
     if (shouldDebit) { accountData.balances[uid] = balance; accountData.ledger.pop(); }
+    if (flow.coupon && coupon) {
+      coupon.used = Math.max(0, Number(coupon.used || 0) - 1);
+      accountData.couponUsed[flow.coupon.code] = (accountData.couponUsed[flow.coupon.code] || []).filter(x => x !== uid);
+    }
     throw persistError;
   }
   const detailLines = Object.entries(details).map(([k,v]) => `• ${k}: ${v}`).join("\n");
@@ -1222,7 +1313,7 @@ bot.action("shop:confirm", async (ctx) => {
     const result = await createBotShopOrder(ctx, flow);
     shopFlows.delete(uid);
     return ctx.reply(`✅ سفارشت ثبت شد!\n\n🧾 کد پیگیری: ${result.id}\n${result.debited ? `💳 مبلغ از موجودی کم شد.\n💰 موجودی باقی‌مانده: ${result.balance.toLocaleString("fa-IR")} تومان\n` : ""}⏳ وضعیت: در انتظار بررسی مدیریت\n\nنتیجه از همین ربات بهت اطلاع داده می‌شه. ❤️`, MAIN_MENU);
-  } catch (error) { console.error("Bot order creation failed:",error.message); return ctx.reply(error.code === "INSUFFICIENT_BALANCE" ? `❌ ${error.message}\n\nبرای ادامه، اول کیف پولت رو شارژ کن.` : "⚠️ ثبت سفارش انجام نشد. کمی بعد دوباره تلاش کن."); }
+  } catch (error) { console.error("Bot order creation failed:",error.message); return ctx.reply(error.code === "INSUFFICIENT_BALANCE" ? `❌ ${error.message}\n\nبرای ادامه، اول کیف پولت رو شارژ کن.` : error.code === "COUPON_INVALID" ? `⚠️ ${error.message}` : "⚠️ ثبت سفارش انجام نشد. کمی بعد دوباره تلاش کن."); }
 });
 
 bot.hears("📦 پیگیری سفارش", async (ctx) => {
@@ -1306,12 +1397,16 @@ async function buildGroupQuoteText(request) {
 ◈ مقدار درخواستی: ${request.amount.toLocaleString("fa-IR")} TON
 
 📊 نرخ روز بازار
-هر ۱ TON: ${formatToman(quote.rateToman)}
-ارزش ${request.amount.toLocaleString("fa-IR")} TON: ${formatToman(market)}
+هر ۱ TON:
+${formatToman(quote.rateToman)}
+ارزش ${request.amount.toLocaleString("fa-IR")} TON:
+${formatToman(market)}
 
 🕸 قیمت فروش Spider Shop
-هر ۱ TON: ${formatToman(quote.rateToman + 20000)}
-جمع سفارش: ${formatToman(shop)}
+هر ۱ TON:
+${formatToman(quote.rateToman + 20000)}
+جمع سفارش:
+${formatToman(shop)}
 
 📈 حجم معاملات ۲۴ ساعته TON
 ${formatVolume(quote.volume24hToman)}
@@ -1434,8 +1529,8 @@ bot.on("text", async (ctx, next) => {
     return ctx.reply("📝 یه مورد دیگه مونده!\n\nاگر کیف پولت برای دریافت TON به Memo یا Comment نیاز داره، همون متن رو اینجا بفرست. اگر نیازی نداره، فقط بنویس «ندارد».\n\n⚠️ اگر مطمئن نیستی، قبل از ثبت سفارش از پشتیبانی راهنمایی بگیر.");
   }
   if (flow.stage === "memo" && flow.kind === "خرید TON") {
-    flow.data["کامنت / Memo"] = value.slice(0,180); flow.stage = "confirm"; shopFlows.set(uid,flow);
-    return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
+    flow.data["کامنت / Memo"] = value.slice(0,180); flow.stage = "coupon"; shopFlows.set(uid,flow);
+    return ctx.reply("🎟 کد تخفیف داری؟ واردش کن؛ اگر نداری بنویس «ندارم».");
   }
   if (flow.kind === "فروش TON" && flow.stage === "bank_first") {
     if (value.length < 2 || value.length > 60 || /\d/.test(value)) return ctx.reply("⚠️ نام معتبر وارد کن.");
@@ -1473,8 +1568,34 @@ bot.on("text", async (ctx, next) => {
   if (flow.stage === "recipient") {
     if (value.length < 3 || value.length > 64) return ctx.reply("⚠️ یوزرنیم معتبر وارد کن؛ مثلاً @username.");
     flow.data["یوزرنیم گیرنده"] = value.startsWith("@") ? value : "@" + value;
+    flow.stage = "coupon"; shopFlows.set(uid,flow);
+    return ctx.reply(`🎟 کد تخفیف داری؟ همین‌جا واردش کن.\n\nاگر کد نداری، بنویس «ندارم» تا سفارش بدون تخفیف ادامه پیدا کنه.`);
+  }
+  if (flow.stage === "coupon") {
+    const code = value.toUpperCase();
+    if (["ندارم","ندارم.","نه","خیر","بدون کد"].includes(value.toLowerCase())) {
+      flow.stage = "confirm"; shopFlows.set(uid,flow);
+      return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
+    }
+    const coupon = accountData.coupons?.[code];
+    if (!coupon || !coupon.active) return ctx.reply("❌ این کد تخفیف معتبر یا فعال نیست. کد رو دوباره بفرست یا بنویس «ندارم».");
+    if ((accountData.couponUsed?.[code] || []).includes(uid)) return ctx.reply("⚠️ قبلاً از این کد استفاده کردی. کد دیگه‌ای وارد کن یا بنویس «ندارم».");
+    if (coupon.maxUses && Number(coupon.used || 0) >= coupon.maxUses) return ctx.reply("⛔ ظرفیت استفاده از این کد تموم شده. کد دیگه‌ای وارد کن یا بنویس «ندارم».");
+    const base = Number(flow.data._total || 0);
+    if (!Number.isSafeInteger(base) || base <= 0) return ctx.reply("⚠️ این سفارش مبلغ ثابت قابل تخفیف نداره؛ بنویس «ندارم» تا ادامه بدیم.");
+    const discount = Math.min(base, Number(coupon.amount) || 0);
+    flow.coupon = {code, discount};
+    flow.data["کد تخفیف"] = code;
+    flow.data["مبلغ تخفیف"] = discount.toLocaleString("fa-IR") + " تومان";
+    flow.data["_total"] = base - discount;
     flow.stage = "confirm"; shopFlows.set(uid,flow);
-    return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
+    return ctx.reply(`🎉 کد تخفیف اعمال شد!
+
+🎟 کد: ${code}
+💸 تخفیف: ${discount.toLocaleString("fa-IR")} تومان
+💰 مبلغ نهایی: ${(base-discount).toLocaleString("fa-IR")} تومان
+
+${shopPreview(flow, publicProfile(ctx.from))}`, shopConfirmKeyboard());
   }
   return next();
 });
