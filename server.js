@@ -678,7 +678,7 @@ const SITE_URL = "https://12mlml12.github.io/spiderman/";
 const MAIN_MENU = Markup.keyboard([
   ["🟢 خرید TON", "🔵 فروش TON"],
   ["⭐ خرید استارز", "🎁 خرید گیفت"],
-  ["💎 خرید پریمیوم", "👛 باز کردن ولت TON"],
+  ["💎 خرید پریمیوم", "👛 باز کردن ولت تلگرام"],
   ["📦 پیگیری سفارش"],
   ["💳 افزایش موجودی"],
   ["👤 حساب کاربری"],
@@ -953,6 +953,38 @@ bot.command("addbalance", async (ctx) => {
   catch (error) { console.warn("Manual balance notification failed:", error.message); }
 });
 
+bot.command("deductbalance", async (ctx) => {
+  if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.reply("⛔ این دستور فقط برای مدیر فعاله.");
+  const parts = String(ctx.message.text || "").trim().split(/\s+/);
+  const uid = String(parts[1] || "");
+  const amount = parseBotNumber(parts[2] || "");
+  if (!/^\d{5,20}$/.test(uid) || !Number.isSafeInteger(amount) || amount <= 0 || amount > 100000000000) {
+    return ctx.reply("فرمت دستور درست نیست.\nنمونه: /deductbalance 123456789 250000\nمبلغ به تومان است.");
+  }
+  const previous = Number(accountData.balances[uid] || 0);
+  if (previous < amount) return ctx.reply(`⛔ موجودی کاربر کافی نیست.\nموجودی فعلی: ${previous.toLocaleString("fa-IR")} تومان`);
+  const next = previous - amount;
+  accountData.balances[uid] = next;
+  accountData.ledger.push({id:"AD"+Date.now().toString(36).toUpperCase()+crypto.randomBytes(2).toString("hex").toUpperCase(),userId:uid,type:"admin_adjustment",amount:-amount,description:"کسر موجودی توسط مدیر",createdAt:Date.now()});
+  try { saveAccountData(); }
+  catch (error) { accountData.balances[uid] = previous; accountData.ledger.pop(); return ctx.reply("⚠️ ذخیره انجام نشد؛ موجودی تغییر نکرد."); }
+  await ctx.reply(`✅ موجودی کم شد.\n🆔 آیدی: ${uid}\n➖ کسر: ${amount.toLocaleString("fa-IR")} تومان\n💰 موجودی قبلی: ${previous.toLocaleString("fa-IR")} تومان\n💳 موجودی جدید: ${next.toLocaleString("fa-IR")} تومان`);
+  try { await bot.telegram.sendMessage(uid, `ℹ️ مبلغ ${amount.toLocaleString("fa-IR")} تومان توسط مدیریت از موجودی حساب شما کسر شد.\nموجودی جدید: ${next.toLocaleString("fa-IR")} تومان`); } catch (_) {}
+});
+
+bot.command("zerobalance", async (ctx) => {
+  if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.reply("⛔ این دستور فقط برای مدیر فعاله.");
+  const uid = String(ctx.message.text || "").trim().split(/\s+/)[1] || "";
+  if (!/^\d{5,20}$/.test(uid)) return ctx.reply("فرمت دستور درست نیست.\nنمونه: /zerobalance 123456789");
+  const previous = Number(accountData.balances[uid] || 0);
+  accountData.balances[uid] = 0;
+  accountData.ledger.push({id:"AD"+Date.now().toString(36).toUpperCase()+crypto.randomBytes(2).toString("hex").toUpperCase(),userId:uid,type:"admin_adjustment",amount:-previous,description:"صفر کردن موجودی توسط مدیر",createdAt:Date.now()});
+  try { saveAccountData(); }
+  catch (error) { accountData.balances[uid] = previous; accountData.ledger.pop(); return ctx.reply("⚠️ ذخیره انجام نشد؛ موجودی تغییر نکرد."); }
+  await ctx.reply(`✅ موجودی کاربر صفر شد.\n🆔 آیدی: ${uid}\n💰 موجودی قبلی: ${previous.toLocaleString("fa-IR")} تومان\n💳 موجودی جدید: ۰ تومان`);
+  try { await bot.telegram.sendMessage(uid, "ℹ️ موجودی حساب شما توسط مدیریت به صفر تغییر داده شد."); } catch (_) {}
+});
+
 bot.command("complete", async (ctx) => {
   if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.reply("⛔ این دستور فقط برای مدیر فعاله.");
   const id = String(ctx.message.text || "").trim().split(/\s+/)[1] || "";
@@ -1001,7 +1033,7 @@ bot.command("pendingtopups", async (ctx) => {
 
 bot.command("menu", (ctx) => ctx.reply("🕸 منوی اصلی Spider Man", MAIN_MENU));
 bot.command("help", (ctx) => ctx.reply(
-  "🕷 راهنمای کوچولوی Spider man\n\n🛒 برای خرید یا فروش، گزینه موردنظرت رو انتخاب کن.\n👤 برای دیدن موجودی و ورود به سایت، «حساب کاربری» رو بزن.\n📦 برای پیگیری سفارش‌هات از «پیگیری سفارش» استفاده کن.\n☎️ هرجا به کمک نیاز داشتی، پشتیبانی کنارت هست. ❤️",
+  "🕷 راهنمای کوچولوی Spider man\n\n🛒 برای خرید یا فروش، گزینه موردنظرت رو انتخاب کن.\n👤 برای دیدن موجودی و ورود به سایت، «حساب کاربری» رو بزن.\n📦 برای پیگیری سفارش‌هات از «پیگیری سفارش» استفاده کن.\n☎️ هرجا به کمک نیاز داشتی، پشتیبانی کنارت هست. ❤️\n\n🔐 دستورات مدیر: /deductbalance ID AMOUNT و /zerobalance ID",
   MAIN_MENU
 ));
 
@@ -1020,6 +1052,23 @@ function startShopFlow(ctx, kind, stage, data = {}) {
   supportWaiting.delete(ctx.from.id);
   shopFlows.set(uid, { kind, stage, data, startedAt:Date.now() });
 }
+const TON_SELL_WALLET = "UQDQG-rUGwVznDM4vQkOiyO-wd5pHC6lQtQK8cOGhckQgdRe";
+function tonToNano(value) {
+  const fixed = Number(value).toFixed(9);
+  const [whole, fraction = ""] = fixed.split(".");
+  return (BigInt(whole) * 1000000000n + BigInt((fraction + "000000000").slice(0, 9))).toString();
+}
+function tonkeeperTransferUrl(amountTon) {
+  const params = new URLSearchParams({ amount: tonToNano(amountTon), text: "Spider man TON sale" });
+  return `https://app.tonkeeper.com/transfer/${TON_SELL_WALLET}?${params.toString()}`;
+}
+function tonSellTransferKeyboard(amountTon) {
+  return Markup.inlineKeyboard([
+    [Markup.button.url("◈ انتقال خودکار با Tonkeeper", tonkeeperTransferUrl(amountTon))],
+    [Markup.button.callback("✅ انتقال دادم", "ton_sell:transferred")],
+    [Markup.button.callback("❌ لغو درخواست", "shop:cancel")]
+  ]);
+}
 function shopConfirmKeyboard() {
   return Markup.inlineKeyboard([[Markup.button.callback("✅ ثبت سفارش", "shop:confirm"), Markup.button.callback("لغو", "shop:cancel")]]);
 }
@@ -1034,9 +1083,9 @@ async function createBotShopOrder(ctx, flow) {
   const now = Date.now(), details = { ...flow.data, "ثبت از": "ربات تلگرام" };
   const total = Number(flow.data._total || 0);
   delete details._total;
-  // Only fixed-price purchases debit the wallet. Selling TON and quote-required orders do not.
-  const isPurchase = String(flow.kind || "").startsWith("خرید");
-  const shouldDebit = isPurchase && Number.isSafeInteger(total) && total > 0;
+  // Every fixed-price customer order uses the wallet, except TON sell requests and quote-required orders.
+  const isSale = String(flow.kind || "").includes("فروش TON");
+  const shouldDebit = !isSale && Number.isSafeInteger(total) && total > 0;
   const balance = Number(accountData.balances[uid] || 0);
   if (shouldDebit && balance < total) {
     const err = new Error(`موجودی ناکافی است. موجودی فعلی: ${balance.toLocaleString("fa-IR")} تومان؛ مبلغ سفارش: ${total.toLocaleString("fa-IR")} تومان.`);
@@ -1070,7 +1119,9 @@ bot.hears("🟢 خرید TON", async (ctx) => {
 });
 bot.hears("🔵 فروش TON", async (ctx) => {
   startShopFlow(ctx,"فروش TON","amount");
-  return ctx.reply("🔵 فروش TON\n\nمقدار TON که قصد فروشش رو داری وارد کن.\nنرخ تخمینی بر اساس نرخ بازار محاسبه می‌شه و تأیید نهایی بعد از بررسی تراکنشه.\n\nبرای لغو /cancel رو بزن.");
+  const rate = await currentTonToman(true);
+  if (!rate?.rateToman) return ctx.reply("⚠️ نرخ لحظه‌ای بازار TON فعلاً در دسترس نیست. چند لحظه بعد دوباره تلاش کن.");
+  return ctx.reply(`🔵 فروش TON به Spider man\n\n📊 نرخ روز بازار هر TON: ${rate.rateToman.toLocaleString("fa-IR")} تومان\n💰 نرخ خرید ما از شما: ${rate.rateToman.toLocaleString("fa-IR")} تومان برای هر TON\n\nمقدار TON که قصد فروشش رو داری وارد کن. مبلغ نهایی پس از بررسی انتقال تأیید می‌شه.\n\n🔐 نکات امنیتی:\n• فقط از همین ربات و آدرس مقصدی که در ادامه نمایش داده می‌شه استفاده کن.\n• قبل از تأیید انتقال، آدرس مقصد و مقدار TON رو داخل Tonkeeper بررسی کن.\n• عبارت بازیابی، رمز کیف پول و کدهای امنیتی رو برای هیچ‌کس ارسال نکن.\n• تا زمان تأیید تراکنش توسط مدیریت، رسیدگی و تسویه نهایی انجام نمی‌شه.\n\nبرای لغو /cancel رو بزن.`);
 });
 bot.hears("⭐ خرید استارز", async (ctx) => {
   startShopFlow(ctx,"خرید Telegram Stars","stars_amount");
@@ -1086,12 +1137,12 @@ bot.hears("💎 خرید پریمیوم", async (ctx) => {
     [Markup.button.callback("۱۲ ماهه · گیفت", "shop:premium:12")]
   ]));
 });
-bot.hears("👛 باز کردن ولت TON", async (ctx) => {
+bot.hears("👛 باز کردن ولت تلگرام", async (ctx) => {
   const rate = await currentTonToman();
   if (!rate?.rateToman) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
   const price = Math.round(rate.rateToman * 0.1 + 20000);
-  startShopFlow(ctx,"درخواست باز کردن ولت TON","recipient",{"سرویس":"باز کردن ولت TON · شامل ۰٫۱ TON","مبلغ محاسبه‌شده":price.toLocaleString("fa-IR")+" تومان","_total":price});
-  return ctx.reply(`👛 درخواست باز کردن ولت TON\n💰 هزینه تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام یا آدرس ولتی که می‌خوای براش راهنمایی دریافت کنی رو بفرست.`);
+  startShopFlow(ctx,"درخواست باز کردن ولت تلگرام","recipient",{"سرویس":"باز کردن ولت تلگرام · شامل ۰٫۱ TON","مبلغ محاسبه‌شده":price.toLocaleString("fa-IR")+" تومان","_total":price});
+  return ctx.reply(`👛 درخواست باز کردن ولت تلگرام\n💰 هزینه تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام یا آدرس ولتی که می‌خوای براش راهنمایی دریافت کنی رو بفرست.`);
 });
 
 bot.action(/^shop:gift:(teddy|rose|giftbox|cake|diamond|trophy)$/, async (ctx) => {
@@ -1109,6 +1160,41 @@ bot.action(/^shop:premium:(3|6|12)$/, async (ctx) => {
   startShopFlow(ctx,`Telegram Premium ${months} ماهه (گیفت)`,"recipient",{"مدت":months+" ماه","روش تحویل":"گیفت","مبلغ":"استعلام از مدیریت","_total":0});
   return ctx.reply("💎 یوزرنیم تلگرام گیرنده پرمیوم رو بفرست (با @ یا بدون @). قیمت نهایی بعد از استعلام مدیریت اعلام می‌شه.");
 });
+bot.action("ton_sell:transferred", async (ctx) => {
+  const uid = String(ctx.from.id), flow = shopFlows.get(uid);
+  if (!flow || flow.kind !== "فروش TON" || flow.stage !== "ton_transfer") return ctx.answerCbQuery("درخواست فروش فعالی پیدا نشد.", { show_alert:true });
+  await ctx.answerCbQuery();
+  flow.stage = "bank_first"; shopFlows.set(uid, flow);
+  return ctx.reply("✅ متوجه شدم. برای ثبت درخواست تسویه، نام خودت رو وارد کن:");
+});
+
+bot.action("ton_sell:submit", async (ctx) => {
+  const uid = String(ctx.from.id), flow = shopFlows.get(uid);
+  if (!flow || flow.kind !== "فروش TON" || flow.stage !== "settlement_confirm") return ctx.answerCbQuery("اطلاعات تسویه پیدا نشد.", { show_alert:true });
+  await ctx.answerCbQuery();
+  const profile = publicProfile(ctx.from), now = Date.now();
+  const id = "SP" + now.toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
+  const details = { ...flow.data };
+  delete details._total; delete details._amountTon;
+  details["نام"] = flow.bankFirst;
+  details["نام خانوادگی"] = flow.bankLast;
+  // Full card number is sent to the admin privately, but only a masked value is kept in the order file.
+  details["شماره کارت"] = "**** **** **** " + flow.bankCard.slice(-4);
+  details["وضعیت انتقال"] = "کاربر اعلام کرده انتقال انجام شده؛ نیازمند بررسی شبکه توسط مدیریت";
+  const total = Number(flow.data._total || 0);
+  const order = { id, userId:uid, profile, type:"فروش TON به ما", details, total:total > 0 ? total : null,
+    paymentMethod:"ton_transfer", paymentStatus:"awaiting_verification", status:"pending", createdAt:now, updatedAt:now,
+    statusHistory:[{status:"pending",at:now}] };
+  orders.push(order);
+  try { saveOrders(); }
+  catch (error) { orders.pop(); console.error("TON sell order save failed:", error.message); return ctx.reply("⚠️ ثبت درخواست انجام نشد. اطلاعاتت پاک نشده؛ دوباره روی ارسال برای تسویه بزن."); }
+  const message = `🔵 درخواست فروش TON و تسویه بانکی\n🧾 کد پیگیری: ${id}\n👤 نام تلگرام: ${[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "ثبت نشده"}\n🆔 آیدی عددی: ${profile.id}\n🔗 یوزرنیم: ${profile.username ? "@"+profile.username : "ندارد"}\n🕒 ساعت ثبت: ${new Date(now).toLocaleString("fa-IR", {timeZone:"Asia/Tehran"})}\n\n◈ مقدار فروش: ${flow.data["مقدار"]}\n💰 مبلغ تخمینی تسویه: ${total.toLocaleString("fa-IR")} تومان\n\n👤 نام صاحب کارت: ${flow.bankFirst} ${flow.bankLast}\n💳 شماره کارت: ${flow.bankCard}\n\n⚠️ وضعیت: ادعای انتقال ثبت شد؛ پیش از تسویه، تراکنش و دریافت وجه باید توسط مدیریت بررسی شود.`;
+  try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, message, orderKeyboard(id,"pending")); }
+  catch (error) { console.error("TON sell admin notification failed:", error.message); }
+  shopFlows.delete(uid);
+  return ctx.reply(`✅ اطلاعات بانکی شما برای پشتیبانی مالی ارسال شد.\n\n🧾 کد پیگیری: ${id}\n⏳ وضعیت: در انتظار بررسی انتقال و تسویه توسط مدیریت.`, MAIN_MENU);
+});
+
 bot.action("shop:cancel", async (ctx) => { shopFlows.delete(String(ctx.from.id)); await ctx.answerCbQuery("لغو شد"); return ctx.reply("درخواست لغو شد. هر وقت خواستی از منوی اصلی شروع کن. 🕷", MAIN_MENU); });
 bot.action("shop:confirm", async (ctx) => {
   const uid = String(ctx.from.id), flow = shopFlows.get(uid);
@@ -1311,8 +1397,11 @@ bot.on("text", async (ctx, next) => {
     const total = flow.kind === "خرید TON" ? Math.round(num * (rate.rateToman + 20000)) : Math.round(num * rate.rateToman);
     flow.data = { "مقدار": num + " TON", "نرخ بازار هر TON": rate.rateToman.toLocaleString("fa-IR") + " تومان", "مبلغ تخمینی": total.toLocaleString("fa-IR") + " تومان", _total: total };
     if (flow.kind === "خرید TON") { flow.stage = "wallet"; shopFlows.set(uid,flow); return ctx.reply(`🟢 مقدار: ${num} TON\n💰 مبلغ تقریبی: ${total.toLocaleString("fa-IR")} تومان\n\nآدرس ولتی که می‌خوای TON بهش ارسال بشه رو بفرست.`); }
-    flow.stage = "tx"; shopFlows.set(uid,flow);
-    return ctx.reply(`🔵 مقدار: ${num} TON\n💰 مبلغ تخمینی فروش: ${total.toLocaleString("fa-IR")} تومان\n\nبعد از انجام انتقال به آدرس اعلام‌شده در سایت/پشتیبانی، TX Hash رو بفرست تا مدیریت تراکنش رو بررسی کنه. فعلاً هیچ انتقالی به آدرس ناشناس انجام نده.`);
+    flow.data["نرخ فروش هر TON"] = rate.rateToman.toLocaleString("fa-IR") + " تومان";
+    flow.data["آدرس مقصد"] = TON_SELL_WALLET;
+    flow.data["_amountTon"] = num;
+    flow.stage = "ton_transfer"; shopFlows.set(uid,flow);
+    return ctx.reply(`🔵 جزئیات انتقال TON\n\n◈ مقدار انتقال: ${num} TON\n💱 نرخ فروش هر TON: ${rate.rateToman.toLocaleString("fa-IR")} تومان\n💰 مبلغ تخمینی تسویه: ${total.toLocaleString("fa-IR")} تومان\n\n📥 آدرس مقصد:\n${TON_SELL_WALLET}\n\n⚠️ قبل از انتقال، آدرس و مقدار را داخل Tonkeeper دوباره بررسی کن. انتقال فقط به همین آدرس انجام شود. پس از انتقال، به ربات برگرد و «انتقال دادم» را بزن.`, tonSellTransferKeyboard(num));
   }
   if (flow.stage === "wallet" && flow.kind === "خرید TON") {
     if (value.length < 20 || value.length > 150) return ctx.reply("⚠️ آدرس ولت معتبر به نظر نمی‌رسه؛ آدرس کامل رو دوباره بفرست.");
@@ -1323,10 +1412,21 @@ bot.on("text", async (ctx, next) => {
     flow.data["کامنت / Memo"] = value.slice(0,180); flow.stage = "confirm"; shopFlows.set(uid,flow);
     return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
   }
-  if (flow.stage === "tx" && flow.kind === "فروش TON") {
-    if (value.length < 20 || value.length > 180) return ctx.reply("⚠️ TX Hash کامل رو وارد کن تا مدیریت بتونه تراکنش رو بررسی کنه.");
-    flow.data["TX Hash"] = value; flow.stage = "confirm"; shopFlows.set(uid,flow);
-    return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
+  if (flow.kind === "فروش TON" && flow.stage === "bank_first") {
+    if (value.length < 2 || value.length > 60 || /\d/.test(value)) return ctx.reply("⚠️ نام معتبر وارد کن.");
+    flow.bankFirst = value; flow.stage = "bank_last"; shopFlows.set(uid,flow);
+    return ctx.reply("نام خانوادگی صاحب کارت رو وارد کن:");
+  }
+  if (flow.kind === "فروش TON" && flow.stage === "bank_last") {
+    if (value.length < 2 || value.length > 60 || /\d/.test(value)) return ctx.reply("⚠️ نام خانوادگی معتبر وارد کن.");
+    flow.bankLast = value; flow.stage = "bank_card"; shopFlows.set(uid,flow);
+    return ctx.reply("شماره کارت ۱۶ رقمی به نام خودت رو بدون فاصله یا با فاصله وارد کن. رمز، CVV2 و کد پیامکی رو ارسال نکن.");
+  }
+  if (flow.kind === "فروش TON" && flow.stage === "bank_card") {
+    const card = value.replace(/[\s-]/g, "");
+    if (!/^\d{16}$/.test(card)) return ctx.reply("⚠️ شماره کارت باید دقیقاً ۱۶ رقم باشه. دوباره وارد کن.");
+    flow.bankCard = card; flow.stage = "settlement_confirm"; shopFlows.set(uid,flow);
+    return ctx.reply(`🧾 اطلاعات تسویه\n\n👤 نام: ${flow.bankFirst} ${flow.bankLast}\n💳 شماره کارت: ${card}\n◈ مقدار فروش: ${flow.data["مقدار"]}\n💰 مبلغ تخمینی: ${Number(flow.data._total || 0).toLocaleString("fa-IR")} تومان\n\nبا زدن دکمه زیر، درخواست برای پشتیبانی مالی ارسال می‌شه. تسویه فقط پس از بررسی تراکنش انجام می‌شه.`, Markup.inlineKeyboard([[Markup.button.callback("📨 ارسال برای تسویه", "ton_sell:submit")],[Markup.button.callback("❌ لغو", "shop:cancel")]]));
   }
   if (flow.stage === "stars_amount" && flow.kind === "خرید Telegram Stars") {
     if (!Number.isSafeInteger(num) || num < 50 || num > 1000000) return ctx.reply("⚠️ تعداد معتبر نیست. حداقل خرید ۵۰ استارزه؛ عدد رو دوباره بفرست.");
