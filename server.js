@@ -100,7 +100,7 @@ function saveOrders() {
 }
 
 const EXTRA_FILE = path.join(process.cwd(), "spider-account-data.json");
-let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {}, coupons: {}, couponUsed: {} };
+let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {}, coupons: {}, couponUsed: {}, broadcastUsers: [] };
 try {
   if (fs.existsSync(EXTRA_FILE)) {
     const saved = JSON.parse(fs.readFileSync(EXTRA_FILE, "utf8"));
@@ -116,7 +116,8 @@ try {
       verified: saved.verified && typeof saved.verified === "object" ? saved.verified : {},
       kycRequests: saved.kycRequests && typeof saved.kycRequests === "object" ? saved.kycRequests : {},
       coupons: saved.coupons && typeof saved.coupons === "object" ? saved.coupons : {},
-      couponUsed: saved.couponUsed && typeof saved.couponUsed === "object" ? saved.couponUsed : {}
+      couponUsed: saved.couponUsed && typeof saved.couponUsed === "object" ? saved.couponUsed : {},
+      broadcastUsers: Array.isArray(saved.broadcastUsers) ? saved.broadcastUsers.map(String) : []
     };
   }
 } catch (err) { console.error("Could not read account database:", err.message); }
@@ -743,6 +744,12 @@ async function showAccountMenu(ctx) {
 }
 
 bot.start(async (ctx) => {
+  const uid = String(ctx.from.id);
+  accountData.broadcastUsers = Array.isArray(accountData.broadcastUsers) ? accountData.broadcastUsers : [];
+  if (!accountData.broadcastUsers.includes(uid)) {
+    accountData.broadcastUsers.push(uid);
+    try { saveAccountData(); } catch (error) { console.error("Could not save broadcast recipient:", error.message); }
+  }
   const payload = String(ctx.startPayload || "");
   if (payload.startsWith("reg_")) {
     // Backward-compatible completion for older, unexpired website registration links.
@@ -756,6 +763,81 @@ bot.start(async (ctx) => {
   if (payload === "account") return showAccountMenu(ctx);
   return ctx.reply(
     `🕷 سلام ${ctx.from.first_name || "دوست من"}! به Spider man خوش اومدی.\n\nاینجا می‌تونی خدمات TON، استارز، گیفت و پرمیوم رو ببینی، سفارش ثبت کنی و حسابت رو مدیریت کنی. ✨\n\nاز منوی پایین انتخاب کن؛ هرجا هم نیاز به راهنمایی داشتی، پشتیبانی کنارت هست. ❤️`, MAIN_MENU
+  );
+});
+
+// ---------- Admin broadcast ----------
+let waitingForBroadcastText = false;
+let pendingBroadcastText = null;
+let pendingBroadcastMessageId = null;
+
+bot.command("broadcast", async (ctx) => {
+  if (String(ctx.from?.id) !== String(ADMIN_CHAT_ID)) return ctx.reply("⛔ این دستور فقط برای مدیر فعاله.");
+  waitingForBroadcastText = true;
+  pendingBroadcastText = null;
+  pendingBroadcastMessageId = null;
+  return ctx.reply("📢 پیام موردنظرت رو بفرست؛ متن، عکس، ویدیو یا فایل.\n\nبرای لغو، /cancel رو بزن.");
+});
+
+bot.on("message", async (ctx, next) => {
+  if (!waitingForBroadcastText || String(ctx.from?.id) !== String(ADMIN_CHAT_ID)) return next();
+  const message = String(ctx.message?.text || ctx.message?.caption || "پیام رسانه‌ای").trim();
+  if (message.startsWith("/")) return ctx.reply("لطفاً پیام رو بفرست یا با /cancel لغو کن.");
+  waitingForBroadcastText = false;
+  pendingBroadcastText = message;
+  pendingBroadcastMessageId = ctx.message.message_id;
+  const recipients = new Set([
+    ...(accountData.broadcastUsers || []),
+    ...Object.keys(accountData.phones || {}),
+    ...Object.keys(accountData.profiles || {}),
+    ...Object.keys(accountData.balances || {})
+  ]);
+  return ctx.reply(
+    `پیش‌نمایش پیام همگانی:\n\n${message}\n\n👥 تعداد گیرنده‌های شناسایی‌شده: ${recipients.size}\n\nارسال بشه؟`,
+    Markup.inlineKeyboard([
+      [Markup.button.callback("🚀 ارسال برای همه", "broadcast:send")],
+      [Markup.button.callback("لغو", "broadcast:cancel")]
+    ])
+  );
+});
+
+bot.action("broadcast:cancel", async (ctx) => {
+  if (String(ctx.from?.id) !== String(ADMIN_CHAT_ID)) return ctx.answerCbQuery("دسترسی غیرمجاز");
+  pendingBroadcastText = null;
+  pendingBroadcastMessageId = null;
+  await ctx.answerCbQuery("لغو شد");
+  return ctx.editMessageText("ارسال پیام همگانی لغو شد.");
+});
+
+bot.action("broadcast:send", async (ctx) => {
+  if (String(ctx.from?.id) !== String(ADMIN_CHAT_ID)) return ctx.answerCbQuery("دسترسی غیرمجاز");
+  if (!pendingBroadcastText) return ctx.answerCbQuery("پیامی برای ارسال وجود نداره.");
+  const message = pendingBroadcastText;
+  const sourceMessageId = pendingBroadcastMessageId;
+  pendingBroadcastText = null;
+  pendingBroadcastMessageId = null;
+  const recipients = [...new Set([
+    ...(accountData.broadcastUsers || []),
+    ...Object.keys(accountData.phones || {}),
+    ...Object.keys(accountData.profiles || {}),
+    ...Object.keys(accountData.balances || {})
+  ])];
+  await ctx.answerCbQuery("ارسال شروع شد");
+  await ctx.editMessageText(`⏳ ارسال پیام برای ${recipients.length} کاربر شروع شد...`);
+  let sent = 0;
+  let failed = 0;
+  for (const userId of recipients) {
+    try {
+      await bot.telegram.copyMessage(userId, ADMIN_CHAT_ID, sourceMessageId);
+      sent++;
+    } catch (error) {
+      failed++;
+      console.error(`Broadcast failed for ${userId}:`, error.message);
+    }
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  return bot.telegram.sendMessage(ADMIN_CHAT_ID,
+    `✅ ارسال همگانی تموم شد.\n\n📨 ارسال موفق: ${sent}\n⚠️ ارسال ناموفق: ${failed}\n👥 کل گیرنده‌ها: ${recipients.length}`
   );
 });
 
@@ -1121,6 +1203,7 @@ const SHOP_GIFTS = [
   { key:"giftbox", title:"گیفت جعبه هدیه", stars:25, price:130000 },
   { key:"cake", title:"گیفت کیک", stars:50, price:255000 },
   { key:"diamond", title:"گیفت الماس", stars:100, price:485000 },
+  { key:"angelbear", title:"خرس فرشته‌ای · فروش ویژه", stars:50, price:255000 },
   { key:"trophy", title:"گیفت جام", stars:1000, price:null }
 ];
 function startShopFlow(ctx, kind, stage, data = {}) {
@@ -1254,14 +1337,14 @@ bot.hears("👛 باز کردن ولت تلگرام", async (ctx) => {
   return ctx.reply(`👛 درخواست باز کردن ولت تلگرام\n💰 هزینه تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام یا آدرس ولتی که می‌خوای براش راهنمایی دریافت کنی رو بفرست.`);
 });
 
-bot.action(/^shop:gift:(teddy|rose|giftbox|cake|diamond|trophy)$/, async (ctx) => {
+bot.action(/^shop:gift:(teddy|rose|giftbox|cake|diamond|angelbear|trophy)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const gift = SHOP_GIFTS.find(g => g.key === ctx.match[1]);
   const rate = gift.price ? null : await currentTonToman();
   if (!gift.price && (!rate?.rateToman || !rate?.tonUsd)) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
   const price = gift.price || Math.round(1000 * rate.rateToman * (0.015 / rate.tonUsd) + 20 * 20000);
   startShopFlow(ctx,`خرید ${gift.title}`,"recipient",{"گیفت":gift.title,"تعداد ستاره":gift.stars,"مبلغ":price.toLocaleString("fa-IR")+" تومان","_total":price});
-  return ctx.reply(`🎁 انتخابت ثبت شد: ${gift.title}\n⭐ تعداد ستاره گیفت: ${gift.stars.toLocaleString("fa-IR")}\n💰 مبلغ سفارش: ${price.toLocaleString("fa-IR")} تومان\n\n📨 حالا یوزرنیم تلگرام گیرنده رو بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، خلاصه سفارش رو برای تأیید بهت نشون می‌دیم. ❤️`);
+  return ctx.reply(`${gift.key === "angelbear" ? "🌟 فروش ویژه!\\n" : ""}🎁 انتخابت ثبت شد: ${gift.title}\n⭐ تعداد ستاره گیفت: ${gift.stars.toLocaleString("fa-IR")}\n💰 مبلغ سفارش: ${price.toLocaleString("fa-IR")} تومان\n\n📨 حالا یوزرنیم تلگرام گیرنده رو بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، خلاصه سفارش رو برای تأیید بهت نشون می‌دیم. ❤️`);
 });
 bot.action(/^shop:premium:(3|6|12)$/, async (ctx) => {
   await ctx.answerCbQuery();
@@ -1342,6 +1425,11 @@ bot.hears("☎️ پشتیبانی", async (ctx) => {
 });
 
 bot.command("cancel", (ctx) => {
+  if (String(ctx.from?.id) === String(ADMIN_CHAT_ID)) {
+    waitingForBroadcastText = false;
+    pendingBroadcastText = null;
+    pendingBroadcastMessageId = null;
+  }
   supportWaiting.delete(ctx.from.id);
   topupFlows.delete(String(ctx.from.id));
   shopFlows.delete(String(ctx.from.id));
