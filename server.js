@@ -9,6 +9,23 @@ app.use(express.json({ limit: "7mb" }));
 
 const SITE_ORIGIN = "https://12mlml12.github.io";
 const bot = new Telegraf(process.env.BOT_TOKEN);
+
+// Group isolation: only public TON/Stars quote requests are handled in groups.
+// All account panels, shopping flows, menus, callbacks and admin tools stay private.
+bot.use(async (ctx, next) => {
+  const chatType = ctx.chat?.type;
+  if (chatType !== "group" && chatType !== "supergroup") return next();
+
+  const message = String(ctx.message?.text || "").trim();
+  if (!message || ctx.from?.is_bot) return;
+
+  // Allow only the explicit group rate commands and plain-text quote requests.
+  if (/^\/(?:rates|stars)(?:@\w+)?(?:\s|$)/i.test(message)) return next();
+  if (!message.startsWith("/") && typeof extractGroupQuote === "function" && extractGroupQuote(message)) {
+    return next();
+  }
+  return;
+});
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID;
 const API_SECRET = process.env.API_SECRET;
 
