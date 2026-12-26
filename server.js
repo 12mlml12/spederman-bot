@@ -1850,6 +1850,83 @@ bot.action("reject", async (ctx) => {
   await ctx.answerCbQuery("این دکمه قدیمی است؛ سفارش جدید را با دکمه اختصاصی خودش مدیریت کن.");
 });
 
+
+// ---------- Admin tools: direct message + statistics ----------
+function isSpiderAdmin(ctx) {
+  return String(ctx.from?.id || "") === String(ADMIN_CHAT_ID || "");
+}
+function completedAtOf(order) {
+  const history = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+  const event = [...history].reverse().find(x => x.status === "completed");
+  return Number(event?.at || order.updatedAt || order.createdAt || 0);
+}
+function buildAdminStatsText() {
+  const dayStart = iranDayStart();
+  const completed = orders.filter(o => o.status === "completed");
+  const todayCompleted = completed.filter(o => completedAtOf(o) >= dayStart);
+  const todayOrders = orders.filter(o => Number(o.createdAt || 0) >= dayStart);
+  const sum = list => list.reduce((n, o) => n + Math.max(0, Number(o.total || 0)), 0);
+  const services = new Map();
+  for (const order of completed) {
+    const key = String(order.type || order.details?.["نوع سفارش"] || "سایر خدمات").trim().slice(0, 60);
+    const row = services.get(key) || { count: 0, total: 0 };
+    row.count += 1;
+    row.total += Math.max(0, Number(order.total || 0));
+    services.set(key, row);
+  }
+  const users = new Set([
+    ...Object.keys(accountData.profiles || {}),
+    ...Object.keys(accountData.phones || {}),
+    ...(Array.isArray(accountData.broadcastUsers) ? accountData.broadcastUsers.map(String) : []),
+    ...orders.map(o => String(o.userId || "")).filter(Boolean)
+  ]);
+  const serviceLines = [...services.entries()]
+    .sort((a, b) => b[1].total - a[1].total)
+    .slice(0, 12)
+    .map(([name, row]) => `• ${name}: ${row.count.toLocaleString("fa-IR")} سفارش | ${row.total.toLocaleString("fa-IR")} تومان`);
+  const pending = orders.filter(o => !["completed", "rejected"].includes(o.status)).length;
+  const rejected = orders.filter(o => o.status === "rejected").length;
+  return `📊 پنل آمار Spider man\n` +
+    `📅 تاریخ: ${new Date().toLocaleDateString("fa-IR", { timeZone: "Asia/Tehran" })}\n\n` +
+    `💰 فروش تکمیل‌شده امروز: ${sum(todayCompleted).toLocaleString("fa-IR")} تومان\n` +
+    `✅ سفارش تکمیل‌شده امروز: ${todayCompleted.length.toLocaleString("fa-IR")}\n` +
+    `🆕 سفارش ثبت‌شده امروز: ${todayOrders.length.toLocaleString("fa-IR")}\n\n` +
+    `📦 آمار خدمات (سفارش‌های تکمیل‌شده کل):\n${serviceLines.length ? serviceLines.join("\n") : "هنوز سفارش تکمیل‌شده‌ای ثبت نشده."}\n\n` +
+    `📈 آمار کلی:\n` +
+    `• فروش کل تکمیل‌شده: ${sum(completed).toLocaleString("fa-IR")} تومان\n` +
+    `• کل سفارش‌ها: ${orders.length.toLocaleString("fa-IR")}\n` +
+    `• در انتظار بررسی: ${pending.toLocaleString("fa-IR")}\n` +
+    `• ردشده: ${rejected.toLocaleString("fa-IR")}\n` +
+    `• کاربران شناخته‌شده: ${users.size.toLocaleString("fa-IR")}`;
+}
+function adminStatsKeyboard() {
+  return Markup.inlineKeyboard([[Markup.button.callback("🔄 به‌روزرسانی آمار", "adminstats:refresh")]]);
+}
+bot.command("sendmsg", async ctx => {
+  if (!isSpiderAdmin(ctx)) return ctx.reply("⛔ این دستور فقط برای مدیر فعاله.");
+  const raw = String(ctx.message?.text || "").trim();
+  const match = raw.match(/^\/sendmsg(?:@\w+)?\s+(\d{5,20})\s+([\s\S]+)$/);
+  if (!match) return ctx.reply("فرمت دستور:\n/sendmsg آیدی_عددی متن پیام\n\nمثال:\n/sendmsg 123456789 سلام، سفارش شما بررسی شد.");
+  const [, targetId, message] = match;
+  try {
+    await bot.telegram.sendMessage(targetId, message);
+    return ctx.reply(`✅ پیام با موفقیت برای کاربر ${targetId} ارسال شد.`);
+  } catch (error) {
+    console.error("Admin direct message failed:", error.message);
+    return ctx.reply(`⚠️ ارسال پیام به ${targetId} انجام نشد.\nممکنه کاربر بات رو شروع نکرده باشه یا دریافت پیام رو مسدود کرده باشه.`);
+  }
+});
+bot.command("stats", async ctx => {
+  if (!isSpiderAdmin(ctx)) return ctx.reply("⛔ این پنل فقط برای مدیر فعاله.");
+  return ctx.reply(buildAdminStatsText(), adminStatsKeyboard());
+});
+bot.action("adminstats:refresh", async ctx => {
+  if (!isSpiderAdmin(ctx)) return ctx.answerCbQuery("دسترسی غیرمجاز");
+  await ctx.answerCbQuery("آمار به‌روز شد");
+  return ctx.editMessageText(buildAdminStatsText(), adminStatsKeyboard()).catch(() => {});
+});
+// ---------- End admin tools ----------
+
 bot.catch((err) => console.error("Bot error:", err));
 
 const PORT = Number(process.env.PORT) || 8080;
