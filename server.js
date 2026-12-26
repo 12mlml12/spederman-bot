@@ -1215,18 +1215,19 @@ bot.command("help", (ctx) => ctx.reply(
 
 const shopFlows = new Map();
 const SHOP_GIFTS = [
-  { key:"teddy", title:"گیفت تدی", stars:15, price:73000 },
-  { key:"heart", title:"گیفت قلب", stars:15, price:73000 },
-  { key:"rose", title:"گیفت رز", stars:25, price:130000 },
-  { key:"giftbox", title:"گیفت جعبه هدیه", stars:25, price:130000 },
-  { key:"cake", title:"گیفت کیک", stars:50, price:255000 },
-  { key:"rocket", title:"گیفت موشک", stars:50, price:255000 },
-  { key:"wine", title:"گیفت شراب", stars:50, price:255000 },
-  { key:"bouquet", title:"گیفت دسته گل", stars:50, price:255000 },
-  { key:"diamond", title:"گیفت الماس", stars:100, price:485000 },
-  { key:"ring", title:"گیفت انگشتر", stars:100, price:485000 },
-  { key:"angelbear", title:"خرس فرشته‌ای · فروش ویژه", stars:50, price:255000 },
-  { key:"trophy", title:"گیفت جام", stars:1000, price:null }
+  // خرس فرشته‌ای همیشه اولین گزینه است؛ برای آن از ایموجی خرس استفاده نمی‌شود.
+  { key:"angelbear", title:"خرس فرشته‌ای · فروش ویژه", emoji:"👼", stars:50, price:255000 },
+  { key:"teddy", title:"گیفت تدی", emoji:"🧸", stars:15, price:73000 },
+  { key:"heart", title:"گیفت قلب", emoji:"❤️", stars:15, price:73000 },
+  { key:"rose", title:"گیفت رز", emoji:"🌹", stars:25, price:130000 },
+  { key:"giftbox", title:"گیفت جعبه هدیه", emoji:"🎁", stars:25, price:130000 },
+  { key:"cake", title:"گیفت کیک", emoji:"🎂", stars:50, price:255000 },
+  { key:"rocket", title:"گیفت موشک", emoji:"🚀", stars:50, price:255000 },
+  { key:"wine", title:"گیفت شراب", emoji:"🍷", stars:50, price:255000 },
+  { key:"bouquet", title:"گیفت دسته گل", emoji:"💐", stars:50, price:255000 },
+  { key:"diamond", title:"گیفت الماس", emoji:"💎", stars:100, price:485000 },
+  { key:"ring", title:"گیفت انگشتر", emoji:"💍", stars:100, price:485000 },
+  { key:"trophy", title:"گیفت جام", emoji:"🏆", stars:1000, price:null }
 ];
 function startShopFlow(ctx, kind, stage, data = {}) {
   const uid = String(ctx.from.id);
@@ -1342,7 +1343,17 @@ bot.hears("⭐ خرید استارز", async (ctx) => {
   return ctx.reply(`⭐ خرید Telegram Stars از Spider man\n\n✨ استارز برای هدیه‌دادن، خرید امکانات تلگرام و استفاده از قابلیت‌های مختلف تلگرام کاربرد داره.\n\n📌 حداقل سفارش: ۵۰ استارز\n📊 مبنای قیمت: نرخ روز TON و معادل دلاری هر استارز\n💱 ارزش روز ۵۰ استارز: ${sample.marketTotal.toLocaleString("fa-IR")} تومان\n🛍 هزینه خدمات و ثبت سفارش: ${sample.serviceFee.toLocaleString("fa-IR")} تومان\n💰 قیمت نهایی ۵۰ استارز: ${sample.total.toLocaleString("fa-IR")} تومان\n\n🕒 آخرین بروزرسانی نرخ: ${quoteUpdatedLabel(rate)}\n\n✍️ حالا تعداد استارز موردنیازت رو به عدد وارد کن؛ مثلاً ۵۰ یا ۱۰۰. بعد از واردکردن تعداد، ریز محاسبه و مبلغ نهایی رو قبل از ثبت سفارش بهت نشون می‌دیم.\n\n↩️ برای لغو، /cancel رو بفرست. ❤️`);
 });
 bot.hears("🎁 خرید گیفت", async (ctx) => {
-  return ctx.reply("🎁 کدوم گیفت رو می‌خوای؟", Markup.inlineKeyboard(SHOP_GIFTS.map(g => [Markup.button.callback(`${g.title} · ${g.stars}⭐`, `shop:gift:${g.key}`)])));
+  const giftButtons = SHOP_GIFTS.map(g =>
+    Markup.button.callback(`${g.emoji} ${g.title}`, `shop:gift:${g.key}`)
+  );
+  const rows = [];
+  for (let i = 0; i < giftButtons.length; i += 2) {
+    rows.push(giftButtons.slice(i, i + 2));
+  }
+  return ctx.reply(
+    "🎁 گیفت موردنظرت رو انتخاب کن:",
+    Markup.inlineKeyboard(rows)
+  );
 });
 bot.hears("💎 خرید پریمیوم", async (ctx) => {
   return ctx.reply("💎 انتخاب مدت پرمیوم\n\nفعلاً پرمیوم یک‌ماهه غیرفعاله؛ کدوم پلن رو می‌خوای؟", Markup.inlineKeyboard([
@@ -1399,8 +1410,38 @@ bot.action("shop:gift_comment:skip", async (ctx) => {
 bot.action(/^shop:premium:(3|6|12)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const months = ctx.match[1];
-  startShopFlow(ctx,`Telegram Premium ${months} ماهه (گیفت)`,"recipient",{"مدت":months+" ماه","روش تحویل":"گیفت","مبلغ":"استعلام از مدیریت","_total":0});
-  return ctx.reply("💎 عالیه! پلن تلگرام پرمیوم به‌صورت گیفت انتخاب شد.\n\n📨 لطفاً یوزرنیم تلگرام گیرنده رو با @ یا بدون @ بفرست.\n💰 قیمت نهایی بعد از استعلام مدیریت اعلام می‌شه و قبل از ثبت قطعی، برای تأیید بهت اطلاع می‌دیم. ❤️");
+  const fragmentUsd = { "3": 11.99, "6": 15.99, "12": 28.99 }[months];
+  const rate = await currentTonToman(true);
+  if (!rate?.rateToman || !rate?.tonUsd) {
+    return ctx.reply("⚠️ نرخ لحظه‌ای TON برای محاسبه قیمت پرمیوم در دسترس نیست. لطفاً کمی بعد دوباره انتخاب کن. ❤️");
+  }
+
+  // Fragment lists Premium gifts in USD; convert that amount to its TON equivalent
+  // using the live TON/USD quote, then add 14,000 Toman per TON as requested.
+  const fragmentTon = fragmentUsd / rate.tonUsd;
+  const saleRatePerTon = rate.rateToman + 14000;
+  const price = Math.round(fragmentTon * saleRatePerTon);
+  const priceLabel = price.toLocaleString("fa-IR");
+  const tonLabel = fragmentTon.toFixed(2);
+  startShopFlow(ctx, `Telegram Premium ${months} ماهه (گیفت)`, "recipient", {
+    "مدت": months + " ماه",
+    "روش تحویل": "گیفت",
+    "قیمت پایه فرگمنت": `${fragmentUsd.toFixed(2)} دلار`,
+    "معادل قیمت فرگمنت": `${tonLabel} TON`,
+    "نرخ بازار هر TON": rate.rateToman.toLocaleString("fa-IR") + " تومان",
+    "نرخ فروش هر TON با سود": saleRatePerTon.toLocaleString("fa-IR") + " تومان",
+    "مبلغ": priceLabel + " تومان",
+    "_total": price
+  });
+  return ctx.reply(`💎 پلن تلگرام پرمیوم ${months} ماهه انتخاب شد.
+
+📊 قیمت پایه فرگمنت: ${fragmentUsd.toFixed(2)} دلار
+◈ معادل تقریبی: ${tonLabel} TON
+💱 نرخ محاسبه هر TON با سود: ${saleRatePerTon.toLocaleString("fa-IR")} تومان
+💰 قیمت نهایی: ${priceLabel} تومان
+🕒 نرخ بازار: ${quoteUpdatedLabel(rate)}
+
+📨 اول یوزرنیم تلگرام گیرنده رو با @ یا بدون @ بفرست؛ بعدش شماره تماس رو هم می‌گیریم تا برای هماهنگی سفارش باهات در ارتباط باشیم. ❤️`);
 });
 bot.action("ton_sell:transferred", async (ctx) => {
   const uid = String(ctx.from.id), flow = shopFlows.get(uid);
@@ -1706,6 +1747,14 @@ bot.on("text", async (ctx, next) => {
   if (flow.stage === "recipient") {
     if (value.length < 3 || value.length > 64) return ctx.reply("⚠️ یوزرنیم معتبر وارد کن؛ مثلاً @username.");
     flow.data["یوزرنیم گیرنده"] = value.startsWith("@") ? value : "@" + value;
+    if (String(flow.kind || "").startsWith("Telegram Premium")) {
+      flow.stage = "premium_phone"; shopFlows.set(uid,flow);
+      return ctx.reply(`📞 حالا شماره تلفنی که برای هماهنگی سفارش پرمیوم بشه باهات تماس گرفت وارد کن.
+
+مثال: 09123456789
+
+🔒 شماره فقط برای پیگیری همین سفارش ثبت و برای مدیریت ارسال می‌شه.`);
+    }
     if (String(flow.kind || "").startsWith("خرید گیفت")) {
       flow.stage = "gift_hide_choice"; shopFlows.set(uid,flow);
       return ctx.reply(
@@ -1718,6 +1767,23 @@ bot.on("text", async (ctx, next) => {
     }
     flow.stage = "coupon"; shopFlows.set(uid,flow);
     return ctx.reply(`🎟 کد تخفیف داری؟ همین‌جا واردش کن.\n\nاگر کد نداری، بنویس «ندارم» تا سفارش بدون تخفیف ادامه پیدا کنه.`);
+  }
+  if (flow.stage === "premium_phone" && String(flow.kind || "").startsWith("Telegram Premium")) {
+    const phone = value
+      .replace(/[۰-۹]/g, d => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+      .replace(/[٠-٩]/g, d => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+      .replace(/[\s()-]/g, "");
+    let normalizedPhone = phone;
+    if (normalizedPhone.startsWith("+98")) normalizedPhone = "0" + normalizedPhone.slice(3);
+    else if (normalizedPhone.startsWith("0098")) normalizedPhone = "0" + normalizedPhone.slice(4);
+    if (!/^09\d{9}$/.test(normalizedPhone)) {
+      return ctx.reply("⚠️ شماره موبایل معتبر وارد کن؛ مثل 09123456789 یا +989123456789.");
+    }
+    flow.data["شماره تماس"] = normalizedPhone;
+    flow.stage = "coupon"; shopFlows.set(uid,flow);
+    return ctx.reply(`✅ شماره تماس ثبت شد.
+
+🎟 کد تخفیف داری؟ اگر نداری، بنویس «ندارم» تا خلاصه سفارش رو ببینی.`);
   }
   if (flow.stage === "gift_comment") {
     if (value.length > 180) return ctx.reply("⚠️ کامنت گیفت حداکثر ۱۸۰ کاراکتر می‌تونه باشه. کوتاه‌ترش کن.");
