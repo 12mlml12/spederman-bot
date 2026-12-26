@@ -1216,10 +1216,15 @@ bot.command("help", (ctx) => ctx.reply(
 const shopFlows = new Map();
 const SHOP_GIFTS = [
   { key:"teddy", title:"گیفت تدی", stars:15, price:73000 },
+  { key:"heart", title:"گیفت قلب", stars:15, price:73000 },
   { key:"rose", title:"گیفت رز", stars:25, price:130000 },
   { key:"giftbox", title:"گیفت جعبه هدیه", stars:25, price:130000 },
   { key:"cake", title:"گیفت کیک", stars:50, price:255000 },
+  { key:"rocket", title:"گیفت موشک", stars:50, price:255000 },
+  { key:"wine", title:"گیفت شراب", stars:50, price:255000 },
+  { key:"bouquet", title:"گیفت دسته گل", stars:50, price:255000 },
   { key:"diamond", title:"گیفت الماس", stars:100, price:485000 },
+  { key:"ring", title:"گیفت انگشتر", stars:100, price:485000 },
   { key:"angelbear", title:"خرس فرشته‌ای · فروش ویژه", stars:50, price:255000 },
   { key:"trophy", title:"گیفت جام", stars:1000, price:null }
 ];
@@ -1354,7 +1359,7 @@ bot.hears("👛 باز کردن ولت تلگرام", async (ctx) => {
   return ctx.reply(`👛 درخواست باز کردن ولت تلگرام\n💰 هزینه تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام یا آدرس ولتی که می‌خوای براش راهنمایی دریافت کنی رو بفرست.`);
 });
 
-bot.action(/^shop:gift:(teddy|rose|giftbox|cake|diamond|angelbear|trophy)$/, async (ctx) => {
+bot.action(/^shop:gift:(teddy|heart|rose|giftbox|cake|rocket|wine|bouquet|diamond|ring|angelbear|trophy)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const gift = SHOP_GIFTS.find(g => g.key === ctx.match[1]);
   const rate = gift.price ? null : await currentTonToman();
@@ -1363,6 +1368,34 @@ bot.action(/^shop:gift:(teddy|rose|giftbox|cake|diamond|angelbear|trophy)$/, asy
   startShopFlow(ctx,`خرید ${gift.title}`,"recipient",{"گیفت":gift.title,"تعداد ستاره":gift.stars,"مبلغ":price.toLocaleString("fa-IR")+" تومان","_total":price});
   return ctx.reply(`${gift.key === "angelbear" ? "🌟 فروش ویژه!\\n" : ""}🎁 انتخابت ثبت شد: ${gift.title}\n⭐ تعداد ستاره گیفت: ${gift.stars.toLocaleString("fa-IR")}\n💰 مبلغ سفارش: ${price.toLocaleString("fa-IR")} تومان\n\n📨 حالا یوزرنیم تلگرام گیرنده رو بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، خلاصه سفارش رو برای تأیید بهت نشون می‌دیم. ❤️`);
 });
+bot.action(/^shop:gift_hide:(yes|no)$/, async (ctx) => {
+  const uid = String(ctx.from.id), flow = shopFlows.get(uid);
+  if (!flow || !String(flow.kind || "").startsWith("خرید گیفت") || flow.stage !== "gift_hide_choice") {
+    return ctx.answerCbQuery("این مرحله از سفارش فعال نیست.", { show_alert:true });
+  }
+  const hide = ctx.match[1] === "yes";
+  flow.data["ارسال به‌صورت هاید"] = hide ? "بله" : "خیر";
+  flow.stage = "gift_comment";
+  shopFlows.set(uid, flow);
+  await ctx.answerCbQuery();
+  return ctx.reply(
+    "💬 دوست داری همراه گیفت کامنت هم ارسال بشه؟\n\nمتن کامنتت رو در پیام بعدی بفرست؛ اگر کامنت نمی‌خوای، دکمه «بدون کامنت» رو بزن.",
+    Markup.inlineKeyboard([[Markup.button.callback("بدون کامنت", "shop:gift_comment:skip")]])
+  );
+});
+
+bot.action("shop:gift_comment:skip", async (ctx) => {
+  const uid = String(ctx.from.id), flow = shopFlows.get(uid);
+  if (!flow || !String(flow.kind || "").startsWith("خرید گیفت") || flow.stage !== "gift_comment") {
+    return ctx.answerCbQuery("این مرحله از سفارش فعال نیست.", { show_alert:true });
+  }
+  flow.data["کامنت گیفت"] = "بدون کامنت";
+  flow.stage = "coupon";
+  shopFlows.set(uid, flow);
+  await ctx.answerCbQuery();
+  return ctx.reply("🎟 کد تخفیف داری؟ اگر کد نداری، بنویس «ندارم» تا سفارش ادامه پیدا کنه.");
+});
+
 bot.action(/^shop:premium:(3|6|12)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const months = ctx.match[1];
@@ -1673,8 +1706,24 @@ bot.on("text", async (ctx, next) => {
   if (flow.stage === "recipient") {
     if (value.length < 3 || value.length > 64) return ctx.reply("⚠️ یوزرنیم معتبر وارد کن؛ مثلاً @username.");
     flow.data["یوزرنیم گیرنده"] = value.startsWith("@") ? value : "@" + value;
+    if (String(flow.kind || "").startsWith("خرید گیفت")) {
+      flow.stage = "gift_hide_choice"; shopFlows.set(uid,flow);
+      return ctx.reply(
+        "🎁 تنظیمات ارسال گیفت\n\nمی‌خوای گیفت به‌صورت هاید ارسال بشه؟\n\nدر حالت هاید، نام فرستنده برای گیرنده نمایش داده نمی‌شه.",
+        Markup.inlineKeyboard([[
+          Markup.button.callback("🕶 بله، هاید ارسال کن", "shop:gift_hide:yes"),
+          Markup.button.callback("📨 خیر، عادی ارسال کن", "shop:gift_hide:no")
+        ]])
+      );
+    }
     flow.stage = "coupon"; shopFlows.set(uid,flow);
     return ctx.reply(`🎟 کد تخفیف داری؟ همین‌جا واردش کن.\n\nاگر کد نداری، بنویس «ندارم» تا سفارش بدون تخفیف ادامه پیدا کنه.`);
+  }
+  if (flow.stage === "gift_comment") {
+    if (value.length > 180) return ctx.reply("⚠️ کامنت گیفت حداکثر ۱۸۰ کاراکتر می‌تونه باشه. کوتاه‌ترش کن.");
+    flow.data["کامنت گیفت"] = value;
+    flow.stage = "coupon"; shopFlows.set(uid,flow);
+    return ctx.reply("🎟 کد تخفیف داری؟ اگر کد نداری، بنویس «ندارم» تا سفارش ادامه پیدا کنه.");
   }
   if (flow.stage === "coupon") {
     const code = value.toUpperCase();
