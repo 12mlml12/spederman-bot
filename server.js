@@ -576,9 +576,11 @@ app.get("/api/account/referrals", requireUser, (req, res) => {
   const uid = String(req.telegramUser.id);
   const invitedIds = Array.isArray(accountData.referrals[uid]) ? accountData.referrals[uid] : [];
   const registered = invitedIds.filter(id => Boolean(accountData.phones[String(id)]));
+  const earnedToman = accountData.ledger.filter(entry => entry.type === "referral_commission" && String(entry.userId) === uid)
+    .reduce((sum, entry) => sum + Math.max(0, Number(entry.amount || 0)), 0);
   const botUsername = "spider_mana_bot";
   res.setHeader("Cache-Control", "no-store");
-  res.json({ success: true, total: invitedIds.length, registered: registered.length,
+  res.json({ success: true, total: invitedIds.length, registered: registered.length, earnedToman,
     link: `https://t.me/${botUsername}?start=ref_${uid}` });
 });
 
@@ -671,6 +673,80 @@ bot.action(/^(topup|comment):(approved|rejected):([A-Za-z0-9]+)$/, async (ctx) =
   }
 });
 
+function applyReferralCommission(order, now = Date.now()) {
+  const type = String(order.type || "");
+  // TON purchases/sales are explicitly excluded from the referral program.
+  if (/\bTON\b/i.test(type) || type.includes("TON")) {
+    order.referralCommissionProcessedAt = now;
+    order.referralCommissionSkippedReason = "ton_excluded";
+    return 0;
+  }
+  const buyerId = String(order.userId || "");
+  const referrerId = String(accountData.referralBy?.[buyerId] || "");
+  if (!buyerId || !referrerId || referrerId === buyerId) {
+    order.referralCommissionProcessedAt = now;
+    order.referralCommissionSkippedReason = "no_referrer";
+    return 0;
+  }
+  if (order.costTotal === null || order.costTotal === undefined) {
+    order.referralCommissionProcessedAt = now;
+    order.referralCommissionSkippedReason = "missing_cost_basis";
+    return 0;
+  }
+  const cost = Number(order.costTotal);
+  if (!Number.isSafeInteger(cost) || cost < 0) {
+    order.referralCommissionProcessedAt = now;
+    order.referralCommissionSkippedReason = "missing_cost_basis";
+    return 0;
+  }
+  const total = Math.max(0, Number(order.total || 0));
+  const profit = Math.max(0, total - cost);
+  const commission = Math.round(profit * 0.05);
+  const existing = accountData.ledger.find(entry => entry.type === "referral_commission" && entry.orderId === order.id);
+  if (existing) {
+    order.referrerId = String(existing.userId);
+    order.profitTotal = profit;
+    order.referralCommissionAmount = Number(existing.amount || 0);
+    order.referralCommissionProcessedAt = Number(existing.createdAt || now);
+    return order.referralCommissionAmount;
+  }
+  order.referrerId = referrerId;
+  order.profitTotal = profit;
+  order.referralCommissionRate = 0.05;
+  order.referralCommissionAmount = commission;
+  order.referralCommissionProcessedAt = now;
+  if (commission <= 0) {
+    order.referralCommissionSkippedReason = "no_positive_profit";
+    return 0;
+  }
+  const previousBalance = Number(accountData.balances[referrerId] || 0);
+  accountData.balances[referrerId] = previousBalance + commission;
+  const entry = {
+    id: "RC" + order.id,
+    userId: referrerId,
+    type: "referral_commission",
+    amount: commission,
+    orderId: order.id,
+    buyerId,
+    profit,
+    description: `پورسانت ۵٪ از سود سفارش ${order.id}`,
+    createdAt: now
+  };
+  accountData.ledger.push(entry);
+  try { saveAccountData(); }
+  catch (error) {
+    accountData.balances[referrerId] = previousBalance;
+    accountData.ledger.pop();
+    delete order.referrerId;
+    delete order.profitTotal;
+    delete order.referralCommissionRate;
+    delete order.referralCommissionAmount;
+    delete order.referralCommissionProcessedAt;
+    throw error;
+  }
+  return commission;
+}
+
 bot.action(/^order:(completed|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
   if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.answerCbQuery("⛔ این گزینه فقط برای مدیر فعاله.");
   const status = ctx.match[1], id = ctx.match[2], order = orders.find(o => o.id === id);
@@ -693,6 +769,16 @@ bot.action(/^order:(completed|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
   order.status = status; order.updatedAt = now;
   order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
   order.statusHistory.push({ status, at:now, previousStatus:oldStatus });
+  if (status === "completed" && !order.referralCommissionProcessedAt) {
+    try { applyReferralCommission(order, now); }
+    catch (commissionError) {
+      order.status = oldStatus;
+      order.updatedAt = now;
+      order.statusHistory.pop();
+      console.error("Referral commission processing failed:", commissionError.message);
+      return ctx.answerCbQuery("ثبت پورسانت انجام نشد؛ سفارش تکمیل نشد. دوباره تلاش کن.", { show_alert:true });
+    }
+  }
   saveOrders();
   await ctx.answerCbQuery(status === "completed" ? "🎉 سفارش تکمیل شد" : "سفارش رد شد");
   try { await ctx.editMessageReplyMarkup(orderKeyboard(id, status).reply_markup); } catch (_) {}
@@ -893,7 +979,9 @@ bot.action("referrals:stats", async ctx => {
   const uid = String(ctx.from.id);
   const ids = Array.isArray(accountData.referrals[uid]) ? accountData.referrals[uid] : [];
   const registered = ids.filter(id => Boolean(accountData.phones[String(id)])).length;
-  return ctx.reply(`📊 آمار زیرمجموعه‌های شما\n\n👥 کل افرادی که با لینک شما وارد بات شده‌اند: ${ids.length.toLocaleString("fa-IR")}\n✅ ثبت‌نام‌کرده‌ها: ${registered.toLocaleString("fa-IR")}\n\nاین بخش صرفاً آماری است و پورسانت یا پاداش مالی در آن محاسبه نمی‌شود.`, Markup.inlineKeyboard([[Markup.button.callback("🔗 ساخت لینک اختصاصی", "referrals:link")]]));
+  const earned = accountData.ledger.filter(entry => entry.type === "referral_commission" && String(entry.userId) === uid)
+    .reduce((sum, entry) => sum + Math.max(0, Number(entry.amount || 0)), 0);
+  return ctx.reply(`📊 آمار زیرمجموعه‌های شما\n\n👥 کل افرادی که با لینک شما وارد بات شده‌اند: ${ids.length.toLocaleString("fa-IR")}\n✅ ثبت‌نام‌کرده‌ها: ${registered.toLocaleString("fa-IR")}\n💰 مجموع پورسانت دریافت‌شده: ${earned.toLocaleString("fa-IR")} تومان\n\nپورسانت برابر ۵٪ سود واقعی سفارش‌های تکمیل‌شده زیرمجموعه‌هاست؛ سفارش‌های TON مشمول پورسانت نیستند.`, Markup.inlineKeyboard([[Markup.button.callback("🔗 ساخت لینک اختصاصی", "referrals:link")]]));
 });
 bot.action("referrals:link", async ctx => {
   await ctx.answerCbQuery();
@@ -1312,7 +1400,7 @@ function quoteUpdatedLabel(rate) {
 }
 function shopPreview(flow, profile) {
   const d = flow.data;
-  const lines = Object.entries(d).filter(([k]) => k !== "_total").map(([k,v]) => `• ${k}: ${v}`).join("\n");
+  const lines = Object.entries(d).filter(([k]) => k !== "_total" && k !== "_cost").map(([k,v]) => `• ${k}: ${v}`).join("\n");
   return `🧾 پیش‌نمایش سفارش\n\n👤 ${[profile.first_name,profile.last_name].filter(Boolean).join(" ") || "کاربر"}\n🆔 ${profile.id}\n🔗 ${profile.username ? "@"+profile.username : "بدون یوزرنیم"}\n\n${lines}\n\nاگه اطلاعات درسته، ثبت سفارش رو بزن. ❤️`;
 }
 async function createBotShopOrder(ctx, flow) {
@@ -1320,11 +1408,14 @@ async function createBotShopOrder(ctx, flow) {
   const id = "SP" + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString("hex").toUpperCase();
   const now = Date.now(), details = { ...flow.data, "ثبت از": "ربات تلگرام" };
   const total = Number(flow.data._total || 0);
+  const costTotal = Number(flow.data._cost);
+  const hasCostBasis = Number.isSafeInteger(costTotal) && costTotal >= 0;
   const coupon = flow.coupon ? accountData.coupons?.[flow.coupon.code] : null;
   if (flow.coupon && (!coupon || !coupon.active || (accountData.couponUsed?.[flow.coupon.code] || []).includes(uid) || (coupon.maxUses && Number(coupon.used || 0) >= coupon.maxUses))) {
     const err = new Error("کد تخفیف دیگر قابل استفاده نیست. سفارش رو دوباره بررسی کن."); err.code = "COUPON_INVALID"; throw err;
   }
   delete details._total;
+  delete details._cost;
   // Every fixed-price customer order uses the wallet, except TON sell requests and quote-required orders.
   const isSale = String(flow.kind || "").includes("فروش TON");
   const shouldDebit = !isSale && Number.isSafeInteger(total) && total > 0;
@@ -1335,6 +1426,7 @@ async function createBotShopOrder(ctx, flow) {
     throw err;
   }
   const order = { id, userId:uid, profile, type:flow.kind, details, total:total > 0 ? total : null,
+    costTotal:hasCostBasis ? costTotal : null,
     paymentMethod:shouldDebit ? "balance" : null, paymentStatus:shouldDebit ? "paid" : (total > 0 ? "awaiting_payment" : "quote_required"),
     status:"pending", createdAt:now, updatedAt:now, statusHistory:[{status:"pending",at:now}] };
   if (shouldDebit) {
@@ -1409,18 +1501,21 @@ bot.hears("💎 خرید پریمیوم", async (ctx) => {
 bot.hears("👛 باز کردن ولت تلگرام", async (ctx) => {
   const rate = await currentTonToman();
   if (!rate?.rateToman) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
-  const price = Math.round(rate.rateToman * 0.1 + 20000);
-  startShopFlow(ctx,"درخواست باز کردن ولت تلگرام","recipient",{"سرویس":"باز کردن ولت تلگرام · شامل ۰٫۱ TON","مبلغ محاسبه‌شده":price.toLocaleString("fa-IR")+" تومان","_total":price});
+  const cost = Math.round(rate.rateToman * 0.1);
+  const price = cost + 20000;
+  startShopFlow(ctx,"درخواست باز کردن ولت تلگرام","recipient",{"سرویس":"باز کردن ولت تلگرام · شامل ۰٫۱ TON","مبلغ محاسبه‌شده":price.toLocaleString("fa-IR")+" تومان","_total":price,"_cost":cost});
   return ctx.reply(`👛 درخواست باز کردن ولت تلگرام\n💰 هزینه تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام یا آدرس ولتی که می‌خوای براش راهنمایی دریافت کنی رو بفرست.`);
 });
 
 bot.action(/^shop:gift:(teddy|heart|rose|giftbox|cake|rocket|wine|bouquet|diamond|ring|angelbear|trophy)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const gift = SHOP_GIFTS.find(g => g.key === ctx.match[1]);
-  const rate = gift.price ? null : await currentTonToman();
-  if (!gift.price && (!rate?.rateToman || !rate?.tonUsd)) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
-  const price = gift.price || Math.round(1000 * rate.rateToman * (0.015 / rate.tonUsd) + 20 * 20000);
-  startShopFlow(ctx,`خرید ${gift.title}`,"recipient",{"گیفت":gift.title,"تعداد ستاره":gift.stars,"مبلغ":price.toLocaleString("fa-IR")+" تومان","_total":price});
+  const rate = await currentTonToman(true);
+  if (!rate?.rateToman || !rate?.tonUsd) return ctx.reply("⚠️ نرخ بازار برای محاسبه بهای تمام‌شده گیفت در دسترس نیست. کمی بعد دوباره امتحان کن.");
+  const marketPerStar = rate.rateToman * (0.015 / rate.tonUsd);
+  const cost = Math.round(gift.stars * marketPerStar);
+  const price = gift.price || Math.round(1000 * marketPerStar + 20 * 20000);
+  startShopFlow(ctx,`خرید ${gift.title}`,"recipient",{"گیفت":gift.title,"تعداد ستاره":gift.stars,"مبلغ":price.toLocaleString("fa-IR")+" تومان","_total":price,"_cost":cost});
   return ctx.reply(`${gift.key === "angelbear" ? "🌟 فروش ویژه!\\n" : ""}🎁 انتخابت ثبت شد: ${gift.title}\n⭐ تعداد ستاره گیفت: ${gift.stars.toLocaleString("fa-IR")}\n💰 مبلغ سفارش: ${price.toLocaleString("fa-IR")} تومان\n\n📨 حالا یوزرنیم تلگرام گیرنده رو بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، خلاصه سفارش رو برای تأیید بهت نشون می‌دیم. ❤️`);
 });
 bot.action(/^shop:gift_hide:(yes|no)$/, async (ctx) => {
@@ -1475,7 +1570,8 @@ bot.action(/^shop:premium:(3|6|12)$/, async (ctx) => {
     "نرخ بازار هر TON": rate.rateToman.toLocaleString("fa-IR") + " تومان",
     "نرخ فروش هر TON با سود": saleRatePerTon.toLocaleString("fa-IR") + " تومان",
     "مبلغ": priceLabel + " تومان",
-    "_total": price
+    "_total": price,
+    "_cost": Math.round(fragmentTon * rate.rateToman)
   });
   return ctx.reply(`💎 پلن تلگرام پرمیوم ${months} ماهه انتخاب شد.
 
@@ -1783,7 +1879,8 @@ bot.on("text", async (ctx, next) => {
       "هزینه خدمات": pricing.serviceFee.toLocaleString("fa-IR") + " تومان",
       "مبلغ نهایی": price.toLocaleString("fa-IR") + " تومان",
       "زمان محاسبه نرخ": quoteUpdatedLabel(rate),
-      _total: price
+      _total: price,
+      _cost: pricing.marketTotal
     };
     flow.stage = "recipient"; shopFlows.set(uid,flow);
     return ctx.reply(`🧾 جزئیات قیمت سفارش استارزت\n\n⭐ تعداد درخواستی: ${num.toLocaleString("fa-IR")} استارز\n📊 ارزش روز استارزها: ${pricing.marketTotal.toLocaleString("fa-IR")} تومان\n🛍 هزینه خدمات و ثبت سفارش: ${pricing.serviceFee.toLocaleString("fa-IR")} تومان\n💰 مبلغ نهایی: ${price.toLocaleString("fa-IR")} تومان\n\n🕒 زمان محاسبه نرخ: ${quoteUpdatedLabel(rate)}\n📌 هزینه خدمات به‌ازای هر بسته ۵۰تایی محاسبه می‌شه؛ برای همین تعداد بسته‌ها در مبلغ نهایی اثر داره.\n\n📨 حالا یوزرنیم تلگرام شخصی که قراره استارزها رو دریافت کنه بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، همه جزئیات سفارش رو دوباره بهت نشون می‌دیم. ❤️`);
