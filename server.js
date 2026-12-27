@@ -592,6 +592,63 @@ app.get("/api/my-orders", requireUser, (req, res) => {
   res.json({ success: true, orders: mine });
 });
 
+// Public, privacy-safe feed for the website's recent-orders ticker.
+// Only paid or completed orders are eligible; customer identity and order details never leave the server.
+app.get("/api/recent-orders", (req, res) => {
+  if (req.headers.origin && req.headers.origin !== SITE_ORIGIN) {
+    return res.status(403).json({ success: false, error: "Forbidden origin" });
+  }
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  try {
+    const toText = value => typeof value === "string" || typeof value === "number" ? String(value) : "";
+    const publicOrders = orders
+      .filter(order => order && (order.status === "completed" || order.paymentStatus === "paid"))
+      .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+      .slice(0, 20)
+      .map(order => {
+        const itemNames = Array.isArray(order.items) ? order.items.map(item => toText(item?.name)) : [];
+        const detailText = Object.entries(order.details || {}).map(([key, value]) => `${key} ${toText(value)}`).join(" ");
+        const searchable = `${toText(order.type)} ${itemNames.join(" ")} ${detailText}`.toLowerCase();
+        let type = "سفارش";
+        if (/star|استار/.test(searchable)) type = "استارز";
+        else if (/gift|گیفت/.test(searchable)) type = "گیفت";
+        else if (/premium|پرمیوم/.test(searchable)) type = "پرمیوم";
+        else if (/(?:^|[^a-z])ton(?:$|[^a-z])/.test(searchable)) type = "TON";
+
+        let quantity = null;
+        // Prefer explicit Stars/amount values in order details (e.g. 700 Stars).
+        const starMatch = searchable.match(/(?:استارز?|stars?)[^0-9۰-۹٠-٩]{0,24}([0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬.]*)|([0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬.]*)\s*(?:استارز?|stars?)/i);
+        if (starMatch) {
+          const raw = starMatch[1] || starMatch[2];
+          quantity = Number(raw.replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[٬,.]/g, ""));
+        }
+        if (!(Number.isFinite(quantity) && quantity > 0)) {
+          const amountEntry = Object.entries(order.details || {}).find(([key]) => /مقدار|تعداد|quantity|amount|stars?/i.test(key));
+          if (amountEntry) {
+            const match = toText(amountEntry[1]).match(/[0-9۰-۹٠-٩]+(?:[.,٬][0-9۰-۹٠-٩]+)*/);
+            if (match) quantity = Number(match[0].replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[.,٬]/g, ""));
+          }
+        }
+        if (!(Number.isFinite(quantity) && quantity > 0) && Array.isArray(order.items) && order.items.length === 1) {
+          const item = order.items[0];
+          const namedAmount = toText(item?.name).match(/([0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬.]*)\s*(?:استارز?|stars?|ton)/i);
+          if (namedAmount) quantity = Number(namedAmount[1].replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[٬,.]/g, ""));
+          else if (type === "گیفت") quantity = Number(item?.quantity || 1);
+        }
+        return {
+          type,
+          quantity: Number.isFinite(quantity) && quantity > 0 ? quantity : null,
+          createdAt: Number(order.createdAt || 0)
+        };
+      });
+    return res.json({ success: true, orders: publicOrders });
+  } catch (error) {
+    console.error("Recent orders feed failed:", error.message);
+    return res.status(500).json({ success: false, error: "Recent orders are temporarily unavailable." });
+  }
+});
+
 app.post("/api/account/orders", requireUser, async (req, res) => {
   try {
     if (req.headers.origin !== SITE_ORIGIN) return res.status(403).json({ error: "Forbidden origin" });
