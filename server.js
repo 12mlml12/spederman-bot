@@ -117,7 +117,7 @@ function saveOrders() {
 }
 
 const EXTRA_FILE = path.join(process.cwd(), "spider-account-data.json");
-let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {}, coupons: {}, couponUsed: {}, broadcastUsers: [] };
+let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {}, coupons: {}, couponUsed: {}, broadcastUsers: [], referralBy: {}, referrals: {} };
 try {
   if (fs.existsSync(EXTRA_FILE)) {
     const saved = JSON.parse(fs.readFileSync(EXTRA_FILE, "utf8"));
@@ -134,7 +134,9 @@ try {
       kycRequests: saved.kycRequests && typeof saved.kycRequests === "object" ? saved.kycRequests : {},
       coupons: saved.coupons && typeof saved.coupons === "object" ? saved.coupons : {},
       couponUsed: saved.couponUsed && typeof saved.couponUsed === "object" ? saved.couponUsed : {},
-      broadcastUsers: Array.isArray(saved.broadcastUsers) ? saved.broadcastUsers.map(String) : []
+      broadcastUsers: Array.isArray(saved.broadcastUsers) ? saved.broadcastUsers.map(String) : [],
+      referralBy: saved.referralBy && typeof saved.referralBy === "object" ? saved.referralBy : {},
+      referrals: saved.referrals && typeof saved.referrals === "object" ? saved.referrals : {}
     };
   }
 } catch (err) { console.error("Could not read account database:", err.message); }
@@ -569,6 +571,17 @@ app.get("/api/account", requireUser, (req, res) => {
   res.json({ success: true, user: publicProfile(req.telegramUser) });
 });
 
+// Referral tracking is informational only; no commissions or monetary rewards are issued.
+app.get("/api/account/referrals", requireUser, (req, res) => {
+  const uid = String(req.telegramUser.id);
+  const invitedIds = Array.isArray(accountData.referrals[uid]) ? accountData.referrals[uid] : [];
+  const registered = invitedIds.filter(id => Boolean(accountData.phones[String(id)]));
+  const botUsername = "spider_mana_bot";
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ success: true, total: invitedIds.length, registered: registered.length,
+    link: `https://t.me/${botUsername}?start=ref_${uid}` });
+});
+
 app.get("/api/my-orders", requireUser, (req, res) => {
   const mine = orders.filter(o => String(o.userId) === String(req.telegramUser.id))
     .sort((a, b) => b.createdAt - a.createdAt)
@@ -755,6 +768,7 @@ async function showAccountMenu(ctx) {
   const verified = Boolean(accountData.verified[uid]);
   return ctx.reply(accountSummaryText(uid), Markup.inlineKeyboard([
     [Markup.button.url("🌐 ورود به حساب سایت", loginUrl)],
+    [Markup.button.callback("👥 باشگاه مشتریان", "customer_club")],
     [Markup.button.callback("💳 افزایش موجودی", "wallet_topup")],
     [Markup.button.callback(verified ? "🏦 اطلاعات کارت‌به‌کارت" : "🔐 احراز هویت برای افزایش سقف", verified ? "card_info" : "customer_kyc")]
   ]));
@@ -768,6 +782,15 @@ bot.start(async (ctx) => {
     try { saveAccountData(); } catch (error) { console.error("Could not save broadcast recipient:", error.message); }
   }
   const payload = String(ctx.startPayload || "");
+  if (payload.startsWith("ref_")) {
+    const referrerId = payload.slice(4);
+    if (/^\d{5,20}$/.test(referrerId) && referrerId !== uid && !accountData.referralBy[uid]) {
+      accountData.referralBy[uid] = referrerId;
+      accountData.referrals[referrerId] = Array.isArray(accountData.referrals[referrerId]) ? accountData.referrals[referrerId] : [];
+      if (!accountData.referrals[referrerId].includes(uid)) accountData.referrals[referrerId].push(uid);
+      saveAccountData();
+    }
+  }
   if (payload.startsWith("reg_")) {
     // Backward-compatible completion for older, unexpired website registration links.
     const challenge = payload.slice(4);
@@ -856,6 +879,27 @@ bot.action("broadcast:send", async (ctx) => {
   return bot.telegram.sendMessage(ADMIN_CHAT_ID,
     `✅ ارسال همگانی تموم شد.\n\n📨 ارسال موفق: ${sent}\n⚠️ ارسال ناموفق: ${failed}\n👥 کل گیرنده‌ها: ${recipients.length}`
   );
+});
+
+bot.action("customer_club", async ctx => {
+  await ctx.answerCbQuery();
+  return ctx.reply("👥 باشگاه مشتریان Spider man\n\nاز گزینه‌های زیر استفاده کن:", Markup.inlineKeyboard([
+    [Markup.button.callback("📊 آمار زیرمجموعه‌ها", "referrals:stats")],
+    [Markup.button.callback("🔗 ساخت لینک اختصاصی", "referrals:link")]
+  ]));
+});
+bot.action("referrals:stats", async ctx => {
+  await ctx.answerCbQuery();
+  const uid = String(ctx.from.id);
+  const ids = Array.isArray(accountData.referrals[uid]) ? accountData.referrals[uid] : [];
+  const registered = ids.filter(id => Boolean(accountData.phones[String(id)])).length;
+  return ctx.reply(`📊 آمار زیرمجموعه‌های شما\n\n👥 کل افرادی که با لینک شما وارد بات شده‌اند: ${ids.length.toLocaleString("fa-IR")}\n✅ ثبت‌نام‌کرده‌ها: ${registered.toLocaleString("fa-IR")}\n\nاین بخش صرفاً آماری است و پورسانت یا پاداش مالی در آن محاسبه نمی‌شود.`, Markup.inlineKeyboard([[Markup.button.callback("🔗 ساخت لینک اختصاصی", "referrals:link")]]));
+});
+bot.action("referrals:link", async ctx => {
+  await ctx.answerCbQuery();
+  const uid = String(ctx.from.id);
+  const link = `https://t.me/spider_mana_bot?start=ref_${uid}`;
+  return ctx.reply(`🔗 لینک اختصاصی دعوت شما:\n${link}\n\nاین لینک را برای دوستانت بفرست تا با ورود به بات در آمار زیرمجموعه‌های تو ثبت شوند.`, Markup.inlineKeyboard([[Markup.button.callback("📊 آمار زیرمجموعه‌ها", "referrals:stats")]]));
 });
 
 bot.hears("👤 حساب کاربری", showAccountMenu);
