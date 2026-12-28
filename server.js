@@ -117,7 +117,7 @@ function saveOrders() {
 }
 
 const EXTRA_FILE = path.join(process.cwd(), "spider-account-data.json");
-let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {}, coupons: {}, couponUsed: {}, broadcastUsers: [], referralBy: {}, referrals: {} };
+let accountData = { balances: {}, topups: [], comments: [], ledger: [], support: [], registrationChallenges: {}, loginTickets: {}, phones: {}, profiles: {}, verified: {}, kycRequests: {}, coupons: {}, couponUsed: {}, broadcastUsers: [], referralBy: {}, referrals: {}, customerClubAwards: {} };
 try {
   if (fs.existsSync(EXTRA_FILE)) {
     const saved = JSON.parse(fs.readFileSync(EXTRA_FILE, "utf8"));
@@ -136,7 +136,8 @@ try {
       couponUsed: saved.couponUsed && typeof saved.couponUsed === "object" ? saved.couponUsed : {},
       broadcastUsers: Array.isArray(saved.broadcastUsers) ? saved.broadcastUsers.map(String) : [],
       referralBy: saved.referralBy && typeof saved.referralBy === "object" ? saved.referralBy : {},
-      referrals: saved.referrals && typeof saved.referrals === "object" ? saved.referrals : {}
+      referrals: saved.referrals && typeof saved.referrals === "object" ? saved.referrals : {},
+      customerClubAwards: saved.customerClubAwards && typeof saved.customerClubAwards === "object" ? saved.customerClubAwards : {}
     };
   }
 } catch (err) { console.error("Could not read account database:", err.message); }
@@ -366,11 +367,102 @@ app.post("/api/auth/bot/consume", (req, res) => {
   res.json({ success: true, token, user: entry.profile });
 });
 
+// ---------- Customer club medals and durable rewards ----------
+const CUSTOMER_MEDALS = [
+  { id:"first_step", title:"اولین قدم", icon:"🕸️", description:"اولین سفارش موفق", threshold:1, rewardText:"کد تخفیف ۵٪", rewardType:"percent_coupon", rewardValue:5 },
+  { id:"steady_customer", title:"مشتری ثابت", icon:"🛍️", description:"۵ سفارش موفق", threshold:5, rewardText:"۲۰٬۰۰۰ تومان اعتبار", rewardType:"credit", rewardValue:20000 },
+  { id:"gift_collector", title:"کلکسیونر گیفت", icon:"🎁", description:"خرید ۱۰ گیفت موفق", threshold:10, rewardText:"یک گیفت ۲۵ استارزی", rewardType:"gift_claim", rewardValue:25, metric:"gifts" },
+  { id:"versatile", title:"همه‌فن‌حریف", icon:"🌟", description:"خرید از ۳ دسته خدمات", threshold:3, rewardText:"۳۰٬۰۰۰ تومان اعتبار", rewardType:"credit", rewardValue:30000, metric:"categories" },
+  { id:"loyal_spider", title:"وفادار اسپایدر", icon:"🕷️", description:"۱۵ سفارش موفق", threshold:15, rewardText:"۷۵٬۰۰۰ تومان اعتبار", rewardType:"credit", rewardValue:75000 },
+  { id:"diamond_spider", title:"اسپایدر الماس", icon:"💎", description:"۳۰ سفارش موفق", threshold:30, rewardText:"۲۰۰٬۰۰۰ تومان اعتبار", rewardType:"credit", rewardValue:200000 }
+];
+function classifyClubOrder(order) {
+  const type = String(order?.type || "");
+  const items = Array.isArray(order?.items) ? order.items : [];
+  const itemText = items.map(x => x?.name || "").join(" ");
+  const source = `${type} ${itemText}`.toLowerCase();
+  if (/(?:^|[^a-z])ton(?:$|[^a-z])|فروش ton|خرید ton/.test(source)) return { excluded:true, category:null, gifts:0 };
+  if (/gift|گیفت/.test(source)) {
+    const giftQty = items.reduce((sum,item) => /gift|گیفت/.test(String(item?.name || "").toLowerCase()) ? sum + Math.max(1, Number(item?.quantity || 1)) : sum, 0);
+    return { excluded:false, category:"gift", gifts:Math.max(1, giftQty) };
+  }
+  if (/star|استار/.test(source)) return { excluded:false, category:"stars", gifts:0 };
+  if (/premium|پرمیوم/.test(source)) return { excluded:false, category:"premium", gifts:0 };
+  if (/wallet|ولت/.test(source)) return { excluded:false, category:"wallet", gifts:0 };
+  return { excluded:false, category:"other", gifts:0 };
+}
+function customerClubProgress(userId) {
+  const completed = orders.filter(o => String(o?.userId) === String(userId) && o.status === "completed");
+  const eligible = completed.map(classifyClubOrder).filter(x => !x.excluded);
+  const gifts = eligible.reduce((sum,x) => sum + x.gifts, 0);
+  const categories = [...new Set(eligible.map(x => x.category).filter(Boolean))];
+  const metrics = { orders:eligible.length, gifts, categories:categories.length };
+  const awards = accountData.customerClubAwards?.[String(userId)] || {};
+  return CUSTOMER_MEDALS.map(medal => {
+    const progress = medal.metric === "gifts" ? metrics.gifts : medal.metric === "categories" ? metrics.categories : metrics.orders;
+    const award = awards[medal.id] || null;
+    return { id:medal.id, title:medal.title, icon:medal.icon, description:medal.description,
+      progress:Math.min(progress, medal.threshold), threshold:medal.threshold, unlocked:progress >= medal.threshold,
+      earned:Boolean(award), earnedAt:award?.awardedAt || null, rewardText:medal.rewardText,
+      rewardStatus:award?.rewardStatus || null, rewardCode:award?.rewardCode || null };
+  });
+}
+function awardCustomerClub(userId) {
+  const uid = String(userId || "");
+  if (!uid) return [];
+  accountData.customerClubAwards ||= {};
+  accountData.customerClubAwards[uid] ||= {};
+  const completed = orders.filter(o => String(o?.userId) === uid && o.status === "completed");
+  const eligible = completed.map(classifyClubOrder).filter(x => !x.excluded);
+  const metrics = { orders:eligible.length, gifts:eligible.reduce((sum,x) => sum+x.gifts,0), categories:new Set(eligible.map(x=>x.category).filter(Boolean)).size };
+  const newlyAwarded = [];
+  const balanceBefore = Number(accountData.balances[uid] || 0);
+  const ledgerLength = accountData.ledger.length;
+  const couponCodes = [];
+  for (const medal of CUSTOMER_MEDALS) {
+    const progress = medal.metric === "gifts" ? metrics.gifts : medal.metric === "categories" ? metrics.categories : metrics.orders;
+    if (progress < medal.threshold || accountData.customerClubAwards[uid][medal.id]) continue;
+    const award = { awardedAt:Date.now(), rewardStatus:"granted" };
+    if (medal.rewardType === "credit") {
+      accountData.balances[uid] = Number(accountData.balances[uid] || 0) + medal.rewardValue;
+      accountData.ledger.push({ id:"CL"+crypto.randomBytes(8).toString("hex").toUpperCase(), userId:uid, type:"customer_club_reward", amount:medal.rewardValue, description:`جایزه مدال ${medal.title}`, createdAt:Date.now() });
+    } else if (medal.rewardType === "percent_coupon") {
+      let code;
+      do { code = `SPIDER5-${crypto.randomBytes(3).toString("hex").toUpperCase()}`; } while (accountData.coupons[code]);
+      accountData.coupons[code] = { code, amount:medal.rewardValue, percent:true, maxUses:1, used:0, active:true, createdAt:Date.now(), createdBy:"customer_club", ownerUserId:uid };
+      award.rewardCode = code;
+      couponCodes.push(code);
+    } else if (medal.rewardType === "gift_claim") {
+      award.rewardStatus = "pending_delivery";
+      award.rewardText = medal.rewardText;
+    }
+    accountData.customerClubAwards[uid][medal.id] = award;
+    newlyAwarded.push({ medal, award });
+  }
+  if (!newlyAwarded.length) return [];
+  try { saveAccountData(); }
+  catch (error) {
+    accountData.balances[uid] = balanceBefore;
+    accountData.ledger.length = ledgerLength;
+    for (const {medal} of newlyAwarded) delete accountData.customerClubAwards[uid][medal.id];
+    for (const code of couponCodes) delete accountData.coupons[code];
+    throw error;
+  }
+  return newlyAwarded;
+}
+
 // Account balance, top-ups and moderated public comments.
 app.get("/api/account/summary", requireUser, (req, res) => {
   const id = String(req.telegramUser.id);
+  try {
+    const newlyAwarded = awardCustomerClub(id);
+    for (const {medal,award} of newlyAwarded) if (award.rewardStatus === "pending_delivery") {
+      bot.telegram.sendMessage(ADMIN_CHAT_ID, `🎁 جایزه مدال آماده تحویل است\nکاربر: ${id}\nمدال: ${medal.title}\nجایزه: یک گیفت ۲۵ استارزی`).catch(error => console.error("Club gift admin notification failed:", error.message));
+    }
+  } catch (error) { console.error("Customer club sync failed:", error.message); }
   res.json({
     success: true, balance: Number(accountData.balances[id] || 0),
+    customerClub: { medals: customerClubProgress(id) },
     verified: Boolean(accountData.verified[id]),
     topups: accountData.topups.filter(x => x.userId === id)
       .sort((a,b) => b.createdAt-a.createdAt)
@@ -570,6 +662,26 @@ function orderKeyboard(id, status = "pending") {
 app.get("/api/account", requireUser, (req, res) => {
   res.json({ success: true, user: publicProfile(req.telegramUser) });
 });
+app.get("/api/account/profile-photo", requireUser, async (req, res) => {
+  try {
+    const photos = await bot.telegram.getUserProfilePhotos(Number(req.telegramUser.id), 0, 1);
+    const sizes = photos?.photos?.[0] || [];
+    const photo = sizes.slice().sort((a,b) => (a.width*a.height)-(b.width*b.height)).pop();
+    if (!photo?.file_id) return res.json({ success:true, photoData:null });
+    const fileUrl = await bot.telegram.getFileLink(photo.file_id);
+    const response = await fetch(fileUrl, { signal:AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error(`Telegram photo HTTP ${response.status}`);
+    const type = response.headers.get("content-type") || "image/jpeg";
+    if (!type.startsWith("image/")) throw new Error("Telegram profile photo was not an image");
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (!bytes.length || bytes.length > 2 * 1024 * 1024) throw new Error("Profile photo size is invalid");
+    res.setHeader("Cache-Control", "private, max-age=300");
+    return res.json({ success:true, photoData:`data:${type};base64,${bytes.toString("base64")}` });
+  } catch (error) {
+    console.warn("Profile photo lookup failed:", error.message);
+    return res.json({ success:true, photoData:null });
+  }
+});
 
 // Referral tracking is informational only; no commissions or monetary rewards are issued.
 app.get("/api/account/referrals", requireUser, (req, res) => {
@@ -607,7 +719,7 @@ app.get("/api/recent-orders", (req, res) => {
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
       .slice(0, 20)
       .map(order => {
-        const itemNames = Array.isArray(order.items) ? order.items.map(item => toText(item?.name)) : [];
+        const itemNames = Array.isArray(order.items) ? order.items.map(item => toText(item?.name).trim()).filter(Boolean) : [];
         const detailText = Object.entries(order.details || {}).map(([key, value]) => `${key} ${toText(value)}`).join(" ");
         const searchable = `${toText(order.type)} ${itemNames.join(" ")} ${detailText}`.toLowerCase();
         let type = "سفارش";
@@ -636,8 +748,13 @@ app.get("/api/recent-orders", (req, res) => {
           if (namedAmount) quantity = Number(namedAmount[1].replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d)).replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[٬,.]/g, ""));
           else if (type === "گیفت") quantity = Number(item?.quantity || 1);
         }
+        const displayItemNames = itemNames.slice(0, 3);
+        const giftDetail = Object.entries(order.details || {}).find(([key,value]) => /گیفت|gift|محصول|آیتم/i.test(key) && toText(value).trim());
+        const candidateName = (displayItemNames.length ? displayItemNames.join("، ") : toText(giftDetail?.[1] || "")).trim();
+        const productName = candidateName && candidateName.length <= 72 ? candidateName : type;
         return {
           type,
+          productName,
           quantity: Number.isFinite(quantity) && quantity > 0 ? quantity : null,
           createdAt: Number(order.createdAt || 0)
         };
@@ -837,11 +954,20 @@ bot.action(/^order:(completed|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
     }
   }
   saveOrders();
+  let clubAwards = [];
+  if (status === "completed" && order.userId) {
+    try { clubAwards = awardCustomerClub(order.userId); }
+    catch (clubError) { console.error("Customer club award failed:", clubError.message); }
+  }
   await ctx.answerCbQuery(status === "completed" ? "🎉 سفارش تکمیل شد" : "سفارش رد شد");
   try { await ctx.editMessageReplyMarkup(orderKeyboard(id, status).reply_markup); } catch (_) {}
   const isRefunded = status === "rejected" && order.paymentStatus === "refunded";
+  const clubMessage = clubAwards.length ? `\n\n🏅 جایزه باشگاه مشتریان:\n${clubAwards.map(({medal,award}) => `• ${medal.title}: ${award.rewardText || medal.rewardText}${award.rewardCode ? `\nکد تخفیف: ${award.rewardCode}` : award.rewardStatus === "pending_delivery" ? "\nوضعیت: در انتظار هماهنگی و تحویل توسط مدیریت" : ""}`).join("\n")}` : "";
+  for (const {medal,award} of clubAwards) if (award.rewardStatus === "pending_delivery") {
+    try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, `🎁 جایزه مدال آماده تحویل است\nکاربر: ${order.userId}\nمدال: ${medal.title}\nجایزه: یک گیفت ۲۵ استارزی`); } catch (e) { console.error("Club gift admin notification failed:", e.message); }
+  }
   const customerMessage = status === "completed"
-    ? `🎉 خبر خوب! سفارش ${id} با موفقیت تکمیل شد.\n\nممنون که Spider man رو انتخاب کردی ❤️`
+    ? `🎉 خبر خوب! سفارش ${id} با موفقیت تکمیل شد.\n\nممنون که Spider man رو انتخاب کردی ❤️${clubMessage}`
     : `⚠️ سفارش ${id} امکان تکمیل نداشت.${isRefunded ? `\n\n💳 مبلغ ${Number(order.total||0).toLocaleString("fa-IR")} تومان به موجودی حسابت برگشت داده شد.` : "\n\nبرای پیگیری با پشتیبانی صحبت کن."}`;
   if (order.userId) {
     try { await bot.telegram.sendMessage(order.userId, customerMessage); }
@@ -1360,11 +1486,33 @@ bot.command("complete", async (ctx) => {
   order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
   order.statusHistory.push({ status:"completed", at:Date.now() });
   saveOrders();
+  let clubAwards = [];
+  if (order.userId) { try { clubAwards = awardCustomerClub(order.userId); } catch (clubError) { console.error("Customer club award failed:", clubError.message); } }
   if (order.userId) {
-    try { await bot.telegram.sendMessage(order.userId, `🎉 خبر خوب! سفارش ${id} با موفقیت تکمیل شد.\n\nممنون که Spider man رو انتخاب کردی ❤️`); }
+    const clubMessage = clubAwards.length ? `\n\n🏅 جایزه باشگاه مشتریان:\n${clubAwards.map(({medal,award}) => `• ${medal.title}: ${award.rewardText || medal.rewardText}${award.rewardCode ? `\nکد تخفیف: ${award.rewardCode}` : award.rewardStatus === "pending_delivery" ? "\nوضعیت: در انتظار تحویل توسط مدیریت" : ""}`).join("\n")}` : "";
+    for (const {medal,award} of clubAwards) if (award.rewardStatus === "pending_delivery") {
+      try { await bot.telegram.sendMessage(ADMIN_CHAT_ID, `🎁 جایزه مدال آماده تحویل است\nکاربر: ${order.userId}\nمدال: ${medal.title}\nجایزه: یک گیفت ۲۵ استارزی`); } catch (e) { console.error("Club gift admin notification failed:", e.message); }
+    }
+    try { await bot.telegram.sendMessage(order.userId, `🎉 خبر خوب! سفارش ${id} با موفقیت تکمیل شد.\n\nممنون که Spider man رو انتخاب کردی ❤️${clubMessage}`); }
     catch (error) { console.warn("Complete command notification failed:", error.message); }
   }
   return ctx.reply(`✅ سفارش ${id} تکمیل شد.`);
+});
+
+// Mark a manually delivered 25-Star club gift as fulfilled.
+bot.command("clubgift_done", async (ctx) => {
+  if (String(ctx.from.id) !== String(ADMIN_CHAT_ID)) return ctx.reply("⛔ این دستور فقط برای مدیر فعاله.");
+  const uid = String(ctx.message.text || "").trim().split(/\s+/)[1] || "";
+  const award = accountData.customerClubAwards?.[uid]?.gift_collector;
+  if (!/^\d{5,20}$/.test(uid) || !award) return ctx.reply("برای این کاربر جایزه کلکسیونر گیفت ثبت نشده است.\nنمونه: /clubgift_done 123456789");
+  if (award.rewardStatus === "delivered") return ctx.reply("این جایزه قبلاً تحویل‌شده ثبت شده است.");
+  if (award.rewardStatus !== "pending_delivery") return ctx.reply("این جایزه در وضعیت انتظار تحویل نیست.");
+  award.rewardStatus = "delivered";
+  award.deliveredAt = Date.now();
+  try { saveAccountData(); }
+  catch (error) { award.rewardStatus = "pending_delivery"; delete award.deliveredAt; return ctx.reply("⚠️ ذخیره وضعیت تحویل انجام نشد."); }
+  try { await bot.telegram.sendMessage(uid, "🎁 جایزه مدال کلکسیونر گیفت با موفقیت تحویل شد. ممنون از همراهی‌ات با Spider man!"); } catch (error) { console.warn("Club gift delivery notification failed:", error.message); }
+  return ctx.reply(`✅ تحویل جایزه گیفت ۲۵ استارزی برای کاربر ${uid} ثبت شد.`);
 });
 
 bot.command("pendingtopups", async (ctx) => {
@@ -1468,7 +1616,7 @@ async function createBotShopOrder(ctx, flow) {
   const costTotal = Number(flow.data._cost);
   const hasCostBasis = Number.isSafeInteger(costTotal) && costTotal >= 0;
   const coupon = flow.coupon ? accountData.coupons?.[flow.coupon.code] : null;
-  if (flow.coupon && (!coupon || !coupon.active || (accountData.couponUsed?.[flow.coupon.code] || []).includes(uid) || (coupon.maxUses && Number(coupon.used || 0) >= coupon.maxUses))) {
+  if (flow.coupon && (!coupon || !coupon.active || (coupon.ownerUserId && String(coupon.ownerUserId) !== uid) || (accountData.couponUsed?.[flow.coupon.code] || []).includes(uid) || (coupon.maxUses && Number(coupon.used || 0) >= coupon.maxUses))) {
     const err = new Error("کد تخفیف دیگر قابل استفاده نیست. سفارش رو دوباره بررسی کن."); err.code = "COUPON_INVALID"; throw err;
   }
   delete details._total;
@@ -1996,12 +2144,12 @@ bot.on("text", async (ctx, next) => {
       return ctx.reply(shopPreview(flow, publicProfile(ctx.from)), shopConfirmKeyboard());
     }
     const coupon = accountData.coupons?.[code];
-    if (!coupon || !coupon.active) return ctx.reply("❌ این کد تخفیف معتبر یا فعال نیست. کد رو دوباره بفرست یا بنویس «ندارم».");
+    if (!coupon || !coupon.active || (coupon.ownerUserId && String(coupon.ownerUserId) !== uid)) return ctx.reply("❌ این کد تخفیف معتبر یا مخصوص حساب تو نیست. کد رو دوباره بفرست یا بنویس «ندارم».");
     if ((accountData.couponUsed?.[code] || []).includes(uid)) return ctx.reply("⚠️ قبلاً از این کد استفاده کردی. کد دیگه‌ای وارد کن یا بنویس «ندارم».");
     if (coupon.maxUses && Number(coupon.used || 0) >= coupon.maxUses) return ctx.reply("⛔ ظرفیت استفاده از این کد تموم شده. کد دیگه‌ای وارد کن یا بنویس «ندارم».");
     const base = Number(flow.data._total || 0);
     if (!Number.isSafeInteger(base) || base <= 0) return ctx.reply("⚠️ این سفارش مبلغ ثابت قابل تخفیف نداره؛ بنویس «ندارم» تا ادامه بدیم.");
-    const discount = Math.min(base, Number(coupon.amount) || 0);
+    const discount = Math.min(base, coupon.percent ? Math.floor(base * (Number(coupon.amount) || 0) / 100) : (Number(coupon.amount) || 0));
     flow.coupon = {code, discount};
     flow.data["کد تخفیف"] = code;
     flow.data["مبلغ تخفیف"] = discount.toLocaleString("fa-IR") + " تومان";
