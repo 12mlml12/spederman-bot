@@ -1561,6 +1561,7 @@ bot.command("help", (ctx) => ctx.reply(
 const shopFlows = new Map();
 const SHOP_GIFTS = [
   { key:"teddy", title:"گیفت تدی", emoji:"🧸", stars:15, price:73000 },
+  { key:"christmas_teddy", title:"تدی کریسمس", emoji:"🎅", stars:50, price:255000, featured:true },
   { key:"heart", title:"گیفت قلب", emoji:"❤️", stars:15, price:73000 },
   { key:"rose", title:"گیفت رز", emoji:"🌹", stars:25, price:130000 },
   { key:"giftbox", title:"گیفت جعبه هدیه", emoji:"🎁", stars:25, price:130000 },
@@ -1718,7 +1719,7 @@ bot.hears("👛 باز کردن ولت تلگرام", async (ctx) => {
   return ctx.reply(`👛 درخواست باز کردن ولت تلگرام\n💰 هزینه تقریبی: ${price.toLocaleString("fa-IR")} تومان\n\nیوزرنیم تلگرام یا آدرس ولتی که می‌خوای براش راهنمایی دریافت کنی رو بفرست.`);
 });
 
-bot.action(/^shop:gift:(teddy|heart|rose|giftbox|cake|rocket|wine|bouquet|diamond|ring|trophy)$/, async (ctx) => {
+bot.action(/^shop:gift:(teddy|christmas_teddy|heart|rose|giftbox|cake|rocket|wine|bouquet|diamond|ring|trophy)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const gift = SHOP_GIFTS.find(g => g.key === ctx.match[1]);
   const rate = await currentTonToman(true);
@@ -1727,7 +1728,7 @@ bot.action(/^shop:gift:(teddy|heart|rose|giftbox|cake|rocket|wine|bouquet|diamon
   const cost = Math.round(gift.stars * marketPerStar);
   const price = gift.price || Math.round(1000 * marketPerStar + 20 * 20000);
   startShopFlow(ctx,`خرید ${gift.title}`,"recipient",{"گیفت":gift.title,"تعداد ستاره":gift.stars,"مبلغ":price.toLocaleString("fa-IR")+" تومان","_total":price,"_cost":cost});
-  return ctx.reply(`${gift.key === "angelbear" ? "🌟 فروش ویژه!\\n" : ""}🎁 انتخابت ثبت شد: ${gift.title}\n⭐ تعداد ستاره گیفت: ${gift.stars.toLocaleString("fa-IR")}\n💰 مبلغ سفارش: ${price.toLocaleString("fa-IR")} تومان\n\n📨 حالا یوزرنیم تلگرام گیرنده رو بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، خلاصه سفارش رو برای تأیید بهت نشون می‌دیم. ❤️`);
+  return ctx.reply(`${gift.featured ? "🌟 فروش ویژه!\n" : ""}🎁 انتخابت ثبت شد: ${gift.title}\n⭐ تعداد ستاره گیفت: ${gift.stars.toLocaleString("fa-IR")}\n💰 مبلغ سفارش: ${price.toLocaleString("fa-IR")} تومان\n\n📨 حالا یوزرنیم تلگرام گیرنده رو بفرست؛ با @ یا بدون @.\nمثلاً: @username\n\nقبل از ثبت نهایی، خلاصه سفارش رو برای تأیید بهت نشون می‌دیم. ❤️`);
 });
 bot.action(/^shop:gift_hide:(yes|no)$/, async (ctx) => {
   const uid = String(ctx.from.id), flow = shopFlows.get(uid);
