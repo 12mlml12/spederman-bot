@@ -10,6 +10,28 @@ app.use(express.json({ limit: "7mb" }));
 const SITE_ORIGIN = "https://12mlml12.github.io";
 const bot = new Telegraf(process.env.BOT_TOKEN);
 
+// Customer inline navigation: button taps update the existing bot message instead of
+// creating a new chat message. Media messages keep Telegraf's normal reply behavior.
+bot.use(async (ctx, next) => {
+  if (ctx.callbackQuery) {
+    const originalReply = ctx.reply.bind(ctx);
+    ctx.reply = async (message, extra) => {
+      const source = ctx.callbackQuery?.message;
+      const replyMarkup = extra?.reply_markup || extra;
+      const needsContactKeyboard = Array.isArray(replyMarkup?.keyboard);
+      if (source?.text && typeof message === "string" && !needsContactKeyboard) {
+        try { return await ctx.editMessageText(message, extra || {}); }
+        catch (error) {
+          if (!/message is not modified/i.test(String(error?.description || error?.message || ""))) throw error;
+          return source;
+        }
+      }
+      return originalReply(message, extra);
+    };
+  }
+  return next();
+});
+
 // Group isolation: only public TON/Stars quote requests are handled in groups.
 // All account panels, shopping flows, menus, callbacks and admin tools stay private.
 bot.use(async (ctx, next) => {
@@ -977,15 +999,14 @@ bot.action(/^order:(completed|rejected):([A-Za-z0-9]+)$/, async (ctx) => {
 });
 
 const SITE_URL = "https://12mlml12.github.io/spiderman/";
-const MAIN_MENU = Markup.keyboard([
-  ["🟢 خرید TON", "🔵 فروش TON"],
-  ["⭐ خرید استارز", "🎁 خرید گیفت"],
-  ["💎 خرید پریمیوم", "👛 باز کردن ولت تلگرام"],
-  ["📦 پیگیری سفارش"],
-  ["💳 افزایش موجودی"],
-  ["👤 حساب کاربری"],
-  ["☎️ پشتیبانی"]
-]).resize();
+const MAIN_MENU = Markup.inlineKeyboard([
+  [Markup.button.callback("🟢 خرید TON", "menu:buy_ton"), Markup.button.callback("🔵 فروش TON", "menu:sell_ton")],
+  [Markup.button.callback("⭐ خرید استارز", "menu:stars"), Markup.button.callback("🎁 خرید گیفت", "menu:gifts")],
+  [Markup.button.callback("💎 خرید پرمیوم", "menu:premium"), Markup.button.callback("👛 ولت تلگرام", "menu:wallet")],
+  [Markup.button.callback("📦 پیگیری سفارش", "menu:orders")],
+  [Markup.button.callback("💳 افزایش موجودی", "menu:topup")],
+  [Markup.button.callback("👤 حساب کاربری", "menu:account"), Markup.button.callback("☎️ پشتیبانی", "menu:support")]
+]);
 
 const supportWaiting = new Set();
 function parseBotNumber(value) {
@@ -1028,7 +1049,7 @@ async function showAccountMenu(ctx) {
     awaitingPhone.add(uid);
     return ctx.reply(
       "👋 برای ساخت حساب Spider man فقط یک قدم مونده!\n\n📱 شماره تلفنی که به همین اکانت تلگرام وصله رو با دکمه زیر بفرست تا حسابت ساخته بشه.\n\n🔒 شماره فقط با تأیید خودت دریافت می‌شه و برای اتصال امن حساب استفاده می‌شه.",
-      Markup.keyboard([[Markup.button.contactRequest("📲 ثبت‌نام با شماره تلفن من")], ["↩️ بازگشت به منو"]]).resize().oneTime()
+      Markup.keyboard([[Markup.button.contactRequest("📲 ثبت‌نام با شماره تلفن من")]]).resize().oneTime()
     );
   }
   const profile = accountData.profiles[uid] || publicProfile(ctx.from);
@@ -1067,7 +1088,7 @@ bot.start(async (ctx) => {
     if (!record || record.expiresAt < Date.now()) return ctx.reply("این لینک دیگه معتبر نیست. از منوی حساب کاربری دوباره شروع کن. 🕷", MAIN_MENU);
     accountData.registrationChallenges[challenge].telegramId = String(ctx.from.id);
     saveAccountData(); awaitingPhone.add(String(ctx.from.id));
-    return ctx.reply("📱 برای ساخت حساب، شماره متصل به همین تلگرام رو با دکمه زیر ارسال کن.", Markup.keyboard([[Markup.button.contactRequest("📲 ارسال شماره تلفن من")], ["↩️ بازگشت به منو"]]).resize().oneTime());
+    return ctx.reply("📱 برای ساخت حساب، شماره متصل به همین تلگرام رو با دکمه زیر ارسال کن.", Markup.keyboard([[Markup.button.contactRequest("📲 ارسال شماره تلفن من")]]).resize().oneTime());
   }
   if (payload === "account") return showAccountMenu(ctx);
   return ctx.reply(
@@ -1173,8 +1194,8 @@ bot.action("referrals:link", async ctx => {
   return ctx.reply(`🔗 لینک اختصاصی دعوت شما:\n${link}\n\nاین لینک را برای دوستانت بفرست تا با ورود به بات در آمار زیرمجموعه‌های تو ثبت شوند.`, Markup.inlineKeyboard([[Markup.button.callback("📊 آمار زیرمجموعه‌ها", "referrals:stats")]]));
 });
 
-bot.hears("👤 حساب کاربری", showAccountMenu);
-bot.hears("↩️ بازگشت به منو", (ctx) => ctx.reply("🕸 برگشتیم به منوی اصلی؛ از کجا شروع کنیم؟", MAIN_MENU));
+bot.action("menu:account", async (ctx) => { try { await ctx.answerCbQuery(); } catch (_) {} return showAccountMenu(ctx); });
+bot.action("menu:home", async (ctx) => { try { await ctx.answerCbQuery(); } catch (_) {} return ctx.reply("🕸 برگشتیم به منوی اصلی؛ از کجا شروع کنیم؟", MAIN_MENU); });
 function iranDayStart(timestamp = Date.now()) {
   const iranOffset = 3.5 * 60 * 60 * 1000;
   const shifted = new Date(timestamp + iranOffset);
@@ -1203,11 +1224,12 @@ function topupMethodKeyboard() {
     [Markup.button.callback("🔐 احراز هویت / افزایش سقف", "customer_kyc")]
   ]);
 }
-bot.hears("💳 افزایش موجودی", async (ctx) => {
+bot.action("menu:topup", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   const uid = String(ctx.from.id);
   if (!accountData.phones[uid]) {
     awaitingPhone.add(uid);
-    return ctx.reply("📱 برای افزایش موجودی، اول باید حساب کاربری‌ات رو با شماره متصل به همین تلگرام ثبت‌نام کنی.\n\nدکمه زیر رو بزن تا ثبت‌نام انجام بشه.", Markup.keyboard([[Markup.button.contactRequest("📲 ثبت‌نام با شماره تلفن من")], ["↩️ بازگشت به منو"]]).resize().oneTime());
+    return ctx.reply("📱 برای افزایش موجودی، اول باید حساب کاربری‌ات رو با شماره متصل به همین تلگرام ثبت‌نام کنی.\n\nدکمه زیر رو بزن تا ثبت‌نام انجام بشه.", Markup.keyboard([[Markup.button.contactRequest("📲 ثبت‌نام با شماره تلفن من")]]).resize().oneTime());
   }
   const remaining = Math.max(0, cardTopupDailyLimit(uid) - cardTopupUsedToday(uid));
   return ctx.reply(`💳 افزایش موجودی کیف پول Spider man\n\n💰 موجودی فعلی: ${Number(accountData.balances[uid] || 0).toLocaleString("fa-IR")} تومان\n📅 سقف روزانه کارت‌به‌کارت: ${cardTopupDailyLimit(uid).toLocaleString("fa-IR")} تومان\n📌 باقی‌مانده امروز: ${remaining.toLocaleString("fa-IR")} تومان\n\n🚨 هشدار امنیتی: فقط به اطلاعاتی اعتماد کن که همین ربات رسمی نمایش می‌ده. هیچ‌وقت رمز پویا، CVV2، کد پیامکی یا کد ورود تلگرام رو برای هیچ‌کس نفرست. مراقب صفحات و پیام‌های جعلی باش!\n\nروش افزایش موجودی رو انتخاب کن:`, topupMethodKeyboard());
@@ -1335,7 +1357,7 @@ bot.on("contact", async (ctx) => {
       [Markup.button.callback("🔐 احراز هویت مشتری", "customer_kyc")]
     ])
   );
-  await ctx.reply("برای دفعات بعد هم کافیه از منوی ربات «حساب کاربری» رو انتخاب کنی. ❤️", MAIN_MENU);
+  // The account confirmation is the only message for registration; the next navigation is inline.
 });
 
 
@@ -1669,19 +1691,22 @@ async function createBotShopOrder(ctx, flow) {
   return { id, balance:accountData.balances[uid] ?? balance, debited:shouldDebit };
 }
 
-bot.hears("🟢 خرید TON", async (ctx) => {
+bot.action("menu:buy_ton", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   startShopFlow(ctx,"خرید TON","amount");
   const rate = await currentTonToman();
   if (!rate?.rateToman) return ctx.reply("🟢 برای خرید TON آماده‌ای؟\n\nفعلاً دریافت نرخ بازار با مشکل روبه‌رو شده. چند لحظه دیگه دوباره امتحان کن؛ قبل از ثبت سفارش، مبلغ دقیق بهت نمایش داده می‌شه. ❤️", MAIN_MENU);
   return ctx.reply(`🟢 خرید TON از Spider man\n\n📊 نرخ روز بازار: هر ۱ TON حدود ${rate.rateToman.toLocaleString("fa-IR")} تومان\n🕒 بروزرسانی: ${quoteUpdatedLabel(rate)}\n💰 نرخ فروش فروشگاه: هر ۱ TON حدود ${(rate.rateToman + 20000).toLocaleString("fa-IR")} تومان\n\n✍️ مقدار TON موردنظرت رو وارد کن؛ مثلاً 2.5\nبعدش مبلغ تقریبی، آدرس ولت و جزئیات سفارش رو مرحله‌به‌مرحله ازت می‌گیریم.\n\n↩️ برای لغو هر زمان /cancel رو بفرست.`, MAIN_MENU);
 });
-bot.hears("🔵 فروش TON", async (ctx) => {
+bot.action("menu:sell_ton", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   startShopFlow(ctx,"فروش TON","amount");
   const rate = await currentTonToman(true);
   if (!rate?.rateToman) return ctx.reply("⚠️ نرخ لحظه‌ای بازار TON فعلاً در دسترس نیست. چند لحظه بعد دوباره تلاش کن.");
   return ctx.reply(`🔵 فروش TON به Spider man\n\n📊 نرخ روز بازار هر TON: ${rate.rateToman.toLocaleString("fa-IR")} تومان\n💰 نرخ خرید ما از شما: ${rate.rateToman.toLocaleString("fa-IR")} تومان برای هر TON\n\nمقدار TON که قصد فروشش رو داری وارد کن. مبلغ نهایی پس از بررسی انتقال تأیید می‌شه.\n\n🔐 نکات امنیتی:\n• فقط از همین ربات و آدرس مقصدی که در ادامه نمایش داده می‌شه استفاده کن.\n• قبل از تأیید انتقال، آدرس مقصد و مقدار TON رو داخل Tonkeeper بررسی کن.\n• عبارت بازیابی، رمز کیف پول و کدهای امنیتی رو برای هیچ‌کس ارسال نکن.\n• تا زمان تأیید تراکنش توسط مدیریت، رسیدگی و تسویه نهایی انجام نمی‌شه.\n\nبرای لغو /cancel رو بزن.`);
 });
-bot.hears("⭐ خرید استارز", async (ctx) => {
+bot.action("menu:stars", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   startShopFlow(ctx,"خرید Telegram Stars","stars_amount");
   const rate = await currentTonToman(true);
   if (!rate?.rateToman || !rate.tonUsd) {
@@ -1690,7 +1715,8 @@ bot.hears("⭐ خرید استارز", async (ctx) => {
   const sample = starsPriceBreakdown(50, rate);
   return ctx.reply(`⭐ خرید Telegram Stars از Spider man\n\n✨ استارز برای هدیه‌دادن، خرید امکانات تلگرام و استفاده از قابلیت‌های مختلف تلگرام کاربرد داره.\n\n📌 حداقل سفارش: ۵۰ استارز\n📊 مبنای قیمت: نرخ روز TON و معادل دلاری هر استارز\n💱 ارزش روز ۵۰ استارز: ${sample.marketTotal.toLocaleString("fa-IR")} تومان\n🛍 هزینه خدمات و ثبت سفارش: ${sample.serviceFee.toLocaleString("fa-IR")} تومان\n💰 قیمت نهایی ۵۰ استارز: ${sample.total.toLocaleString("fa-IR")} تومان\n\n🕒 آخرین بروزرسانی نرخ: ${quoteUpdatedLabel(rate)}\n\n✍️ حالا تعداد استارز موردنیازت رو به عدد وارد کن؛ مثلاً ۵۰ یا ۱۰۰. بعد از واردکردن تعداد، ریز محاسبه و مبلغ نهایی رو قبل از ثبت سفارش بهت نشون می‌دیم.\n\n↩️ برای لغو، /cancel رو بفرست. ❤️`);
 });
-bot.hears("🎁 خرید گیفت", async (ctx) => {
+bot.action("menu:gifts", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   const giftButtons = SHOP_GIFTS.map(g =>
     Markup.button.callback(`${g.emoji} ${g.title}`, `shop:gift:${g.key}`)
   );
@@ -1703,14 +1729,16 @@ bot.hears("🎁 خرید گیفت", async (ctx) => {
     Markup.inlineKeyboard(rows)
   );
 });
-bot.hears("💎 خرید پریمیوم", async (ctx) => {
+bot.action("menu:premium", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   return ctx.reply("💎 انتخاب مدت پرمیوم\n\nفعلاً پرمیوم یک‌ماهه غیرفعاله؛ کدوم پلن رو می‌خوای؟", Markup.inlineKeyboard([
     [Markup.button.callback("۳ ماهه · گیفت", "shop:premium:3")],
     [Markup.button.callback("۶ ماهه · گیفت", "shop:premium:6")],
     [Markup.button.callback("۱۲ ماهه · گیفت", "shop:premium:12")]
   ]));
 });
-bot.hears("👛 باز کردن ولت تلگرام", async (ctx) => {
+bot.action("menu:wallet", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   const rate = await currentTonToman();
   if (!rate?.rateToman) return ctx.reply("⚠️ نرخ بازار فعلاً در دسترس نیست. کمی بعد دوباره امتحان کن.");
   const cost = Math.round(rate.rateToman * 0.1);
@@ -1842,7 +1870,8 @@ bot.action("shop:confirm", async (ctx) => {
   } catch (error) { console.error("Bot order creation failed:",error.message); return ctx.reply(error.code === "INSUFFICIENT_BALANCE" ? `❌ ${error.message}\n\nبرای ادامه، اول کیف پولت رو شارژ کن.` : error.code === "COUPON_INVALID" ? `⚠️ ${error.message}` : "⚠️ ثبت سفارش انجام نشد. کمی بعد دوباره تلاش کن."); }
 });
 
-bot.hears("📦 پیگیری سفارش", async (ctx) => {
+bot.action("menu:orders", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   const mine = orders
     .filter(o => String(o.userId) === String(ctx.from.id))
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
@@ -1860,7 +1889,8 @@ bot.hears("📦 پیگیری سفارش", async (ctx) => {
   return ctx.reply(`📦 آخرین سفارش‌های تو:\n\n${lines.join("\n\n")}\n\nبرای جزئیات بیشتر، بخش حساب کاربری سایت رو ببین.`, MAIN_MENU);
 });
 
-bot.hears("☎️ پشتیبانی", async (ctx) => {
+bot.action("menu:support", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch (_) {}
   supportWaiting.add(ctx.from.id);
   await ctx.reply(
     "☎️ پشتیبانی Spider Man\n\nپیامت رو در یک پیام بفرست؛ درخواستت مستقیم برای پشتیبانی ارسال می‌شه. لطفاً اطلاعات حساس مثل رمز عبور یا کد ورودت رو ارسال نکن.\n\nبرای لغو، /cancel رو بزن."
