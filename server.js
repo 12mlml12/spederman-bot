@@ -1065,6 +1065,8 @@ async function showAccountMenu(ctx) {
 }
 
 bot.start(async (ctx) => {
+  // Clear any persistent legacy reply keyboard before showing the current inline UI.
+  await ctx.reply("🕷", Markup.removeKeyboard());
   const uid = String(ctx.from.id);
   accountData.broadcastUsers = Array.isArray(accountData.broadcastUsers) ? accountData.broadcastUsers : [];
   if (!accountData.broadcastUsers.includes(uid)) {
@@ -1213,7 +1215,7 @@ function cardTopupUsedToday(uid) {
 function cardPaymentDetailsText(uid) {
   const verified = Boolean(accountData.verified[String(uid)]);
   const limit = cardTopupDailyLimit(uid);
-  return `🏦 اطلاعات کارت‌به‌کارت Spider man\n\nبانک: ایران‌زمین\nشماره کارت: 5057 8519 4097 3560\nبه نام: ماهان معینی‌فرد\n\n📌 سقف روزانه کارت‌به‌کارت حساب شما: ${limit.toLocaleString("fa-IR")} تومان\n${verified ? "✅ احراز هویت تأیید شده؛ سقف افزایش‌یافته برای حساب شما فعاله." : "🔐 برای افزایش سقف کارت‌به‌کارت، احراز هویت حساب کاربری لازمه."}\n\n⚠️ فقط به همین شماره کارت واریز کن. قبل از پرداخت، نام صاحب کارت رو بررسی کن. بعد از واریز، تصویر واضح رسید رو همین‌جا ارسال کن. شارژ موجودی فقط پس از بررسی و تأیید مدیریت انجام می‌شه.`;
+  return `🏦 اطلاعات کارت‌به‌کارت Spider man\n\nبانک: ایران‌زمین\nشماره کارت: \u200E5057 8519 4097 3560\u200E\nبه نام: ماهان معینی‌فرد\n\n📌 سقف روزانه کارت‌به‌کارت حساب شما: ${limit.toLocaleString("fa-IR")} تومان\n${verified ? "✅ احراز هویت تأیید شده؛ سقف افزایش‌یافته برای حساب شما فعاله." : "🔐 برای افزایش سقف کارت‌به‌کارت، احراز هویت حساب کاربری لازمه."}\n\n⚠️ فقط به همین شماره کارت واریز کن. قبل از پرداخت، نام صاحب کارت رو بررسی کن. بعد از واریز، تصویر واضح رسید رو همین‌جا ارسال کن. شارژ موجودی فقط پس از بررسی و تأیید مدیریت انجام می‌شه.`;
 }
 
 const topupFlows = new Map();
@@ -1350,6 +1352,7 @@ bot.on("contact", async (ctx) => {
   accountData.profiles[uid] = profile;
   const loginUrl = issueAccountLoginTicket(profile);
   saveAccountData();
+  await ctx.reply("✅ شماره دریافت شد؛ دکمه ثبت‌نام حذف شد.", Markup.removeKeyboard());
   await ctx.reply(
     `🎉 حسابت با موفقیت ساخته شد!\n\n${accountSummaryText(uid)}\n\nحالا می‌تونی با خیال راحت وارد سایت بشی. 🕷`,
     Markup.inlineKeyboard([
