@@ -10,8 +10,41 @@ app.use(express.json({ limit: "7mb" }));
 const SITE_ORIGIN = "https://12mlml12.github.io";
 const bot = new Telegraf(process.env.BOT_TOKEN);
 
-// Customer inline navigation: button taps update the existing bot message instead of
-// creating a new chat message. Media messages keep Telegraf's normal reply behavior.
+// Public custom-emoji packs are loaded by the bot itself; the operator does not
+// need a Telegram Premium account. If a pack cannot be read, normal text remains safe.
+const CUSTOM_EMOJI_PACKS = ["Emoji004_1912SocialMedia", "Taj_Mehyar", "TONEmoji"];
+const customEmojiIds = new Map();
+function addCustomEmojiEntities(text, extra = {}) {
+  if (typeof text !== "string" || customEmojiIds.size === 0) return extra;
+  const entities = Array.isArray(extra.entities) ? [...extra.entities] : [];
+  let offset = 0;
+  for (const glyph of Array.from(text)) {
+    const customEmojiId = customEmojiIds.get(glyph);
+    if (customEmojiId) entities.push({ type: "custom_emoji", offset, length: glyph.length, custom_emoji_id: customEmojiId });
+    offset += glyph.length;
+  }
+  return entities.length ? { ...extra, entities } : extra;
+}
+async function loadCustomEmojiPacks() {
+  for (const packName of CUSTOM_EMOJI_PACKS) {
+    try {
+      const set = await bot.telegram.getStickerSet(packName);
+      for (const sticker of (set.stickers || [])) {
+        if (sticker.emoji && sticker.custom_emoji_id && !customEmojiIds.has(sticker.emoji)) {
+          customEmojiIds.set(sticker.emoji, sticker.custom_emoji_id);
+        }
+      }
+      console.log(`Loaded ${set.stickers?.length || 0} custom emoji items from ${packName}.`);
+    } catch (error) {
+      console.warn(`Could not load custom emoji pack ${packName}:`, error.message);
+    }
+  }
+  console.log(`Custom emoji mappings ready: ${customEmojiIds.size}`);
+}
+
+// Customer inline navigation: button taps update the existing bot message and
+// keep a per-user screen history so the Back button can restore the previous view.
+const customerNavigationStacks = new Map();
 bot.use(async (ctx, next) => {
   if (ctx.callbackQuery) {
     const originalReply = ctx.reply.bind(ctx);
@@ -20,13 +53,28 @@ bot.use(async (ctx, next) => {
       const replyMarkup = extra?.reply_markup || extra;
       const needsContactKeyboard = Array.isArray(replyMarkup?.keyboard);
       if (source?.text && typeof message === "string" && !needsContactKeyboard) {
-        try { return await ctx.editMessageText(message, extra || {}); }
+        const uid = String(ctx.from?.id || "");
+        const isCustomer = ctx.chat?.type === "private" && uid !== String(ADMIN_CHAT_ID || "");
+        let nextExtra = extra || {};
+        if (isCustomer && replyMarkup?.inline_keyboard) {
+          const stack = customerNavigationStacks.get(uid) || [];
+          stack.push({ text: source.text, entities: source.entities, reply_markup: source.reply_markup });
+          if (stack.length > 20) stack.shift();
+          customerNavigationStacks.set(uid, stack);
+          const keyboard = replyMarkup.inline_keyboard.map(row => row.slice());
+          const hasBack = keyboard.some(row => row.some(button => button.callback_data === "nav:back"));
+          if (!hasBack) keyboard.push([{ text: "↩️ بازگشت", callback_data: "nav:back" }]);
+          if (extra?.reply_markup) nextExtra = { ...extra, reply_markup: { ...replyMarkup, inline_keyboard: keyboard } };
+          else nextExtra = { ...replyMarkup, inline_keyboard: keyboard };
+        }
+        nextExtra = addCustomEmojiEntities(message, nextExtra);
+        try { return await ctx.editMessageText(message, nextExtra); }
         catch (error) {
           if (!/message is not modified/i.test(String(error?.description || error?.message || ""))) throw error;
           return source;
         }
       }
-      return originalReply(message, extra);
+      return originalReply(message, typeof message === "string" && !needsContactKeyboard ? addCustomEmojiEntities(message, extra || {}) : extra);
     };
   }
   return next();
@@ -1008,6 +1056,21 @@ const MAIN_MENU = Markup.inlineKeyboard([
   [Markup.button.callback("👤 حساب کاربری", "menu:account"), Markup.button.callback("☎️ پشتیبانی", "menu:support")]
 ]);
 
+bot.action("nav:back", async (ctx) => {
+  await ctx.answerCbQuery();
+  const uid = String(ctx.from?.id || "");
+  const stack = customerNavigationStacks.get(uid) || [];
+  const previous = stack.pop();
+  customerNavigationStacks.set(uid, stack);
+  if (!previous?.text) return ctx.editMessageText("🕷 منوی اصلی Spider man\n\nاز بخش موردنظرت انتخاب کن:", MAIN_MENU);
+  const extra = previous.reply_markup ? { reply_markup: previous.reply_markup, entities: previous.entities } : {};
+  try { return await ctx.editMessageText(previous.text, extra); }
+  catch (error) {
+    if (/message is not modified/i.test(String(error?.description || error?.message || ""))) return;
+    return ctx.editMessageText("🕷 منوی اصلی Spider man\n\nاز بخش موردنظرت انتخاب کن:", MAIN_MENU);
+  }
+});
+
 const supportWaiting = new Set();
 function parseBotNumber(value) {
   const normalized = String(value || "")
@@ -1197,7 +1260,7 @@ bot.action("referrals:link", async ctx => {
 });
 
 bot.action("menu:account", async (ctx) => { try { await ctx.answerCbQuery(); } catch (_) {} return showAccountMenu(ctx); });
-bot.action("menu:home", async (ctx) => { try { await ctx.answerCbQuery(); } catch (_) {} return ctx.reply("🕸 برگشتیم به منوی اصلی؛ از کجا شروع کنیم؟", MAIN_MENU); });
+bot.action("menu:home", async (ctx) => { try { await ctx.answerCbQuery(); } catch (_) {} customerNavigationStacks.set(String(ctx.from?.id || ""), []); return ctx.reply("🕸 برگشتیم به منوی اصلی؛ از کجا شروع کنیم؟", MAIN_MENU); });
 function iranDayStart(timestamp = Date.now()) {
   const iranOffset = 3.5 * 60 * 60 * 1000;
   const shifted = new Date(timestamp + iranOffset);
@@ -2333,6 +2396,7 @@ async function start() {
   } catch (error) {
     console.error("Could not configure Telegram Open menu button:", error.message);
   }
+  await loadCustomEmojiPacks();
   app.listen(PORT, "0.0.0.0", () => console.log(`Server running on port ${PORT}`));
   await bot.launch();
 }
